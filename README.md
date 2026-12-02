@@ -215,17 +215,17 @@ and `docs/clamshell-research.md`.
 awake display          # install vdisplay if needed, add the virtual display now and at login
 awake display status   # is it on?
 awake display off      # remove the virtual display (vdisplay itself stays installed)
-awake display auto     # macOS: only while the lid is closed and a monitor is missing (see below)
+awake display auto     # macOS: only while no monitor is connected (see below)
 ```
 
 - Left on next to real monitors, the virtual display is one more screen you can't see, and windows
-  can open on it. `awake display auto` (macOS) adds it only while the lid is closed and a monitor is
-  missing, and removes it a few seconds after the monitor is back or the lid is opened. It counts
-  the monitors connected when you run it (`awake display auto on 2` sets the number). With some
-  monitor still attached it waits about 10 seconds, so a flickering KVM doesn't toggle it; with
-  none it acts at once, but it can't act while the Mac is asleep, and whether the Mac stays up in
-  that moment is not yet confirmed. If you remove a monitor for good, run it again.
-  `awake display auto off` removes it; `awake display on` or `off` also ends auto mode.
+  can open on it. `awake display auto` (macOS) uses vdisplay's auto mode instead: the display is
+  added only while the lid is closed (or there is none), the Mac is on AC and **no** monitor is
+  connected, after about 15 seconds, and removed when one returns. A KVM or dock that keeps
+  reporting a monitor means it stays off. It doesn't keep the Mac awake: a lid-closed MacBook that
+  loses its last monitor will likely sleep first. It starts at login; `awake display auto off`
+  removes it, and `awake display on` or `off` also ends it. Each user runs it once on their own
+  Mac and needs access to the private vdisplay repository.
 - It runs vdisplay through `brew services`, so it comes back after restarts. For other
   resolutions or more options, use `vdisplay` directly (`vdisplay --help`).
 - `awake status`, `awake clamshell` and the menu bar icon show it once it's installed, and

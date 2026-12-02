@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.16.0 (2026-12-02)
 
-- macOS: `awake display auto` keeps the virtual display only while the lid is closed and a physical monitor is
-  missing (none left, or fewer than usual), so it no longer swallows windows when monitors are attached. Not yet verified on hardware.
+- macOS: `awake display auto` runs vdisplay's auto mode at login: the virtual display exists only while the lid
+  is closed (or there is none), the Mac is on AC and no monitor is connected. It does not keep the Mac awake,
+  and adding the display has not yet been verified on real hardware.
+- macOS: `awake on` now says when a management profile forces the screen saver, instead of reporting it off.
+- Tests no longer touch the real launchd (one could unload a running agent).
+- Linux: only the version number changes.
 
 ## 1.15.2 (2026-11-24)
 

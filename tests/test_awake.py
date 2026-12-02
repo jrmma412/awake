@@ -26,7 +26,8 @@ def awake_env(home, extra=None):
                AWAKE_LID_CONF=str(home / "awake-lid.conf"),
                AWAKE_VD_BOOT=str(home / "modules-load.d" / "awake-vdisplay.conf"),
                AWAKE_VKMS=str(home / "sys-module-vkms"), AWAKE_DRM=str(home / "sys-class-drm"),
-               AWAKE_MODULES=str(home / "lib-modules"))
+               AWAKE_MODULES=str(home / "lib-modules"),
+               AWAKE_MANAGED_DIR=str(home / "managed"))
     env.update(extra or {})
     return env
 
@@ -1445,54 +1446,86 @@ def test_release_workflow_is_valid_and_guarded():
     assert "scripts/pin-formula.sh" in text
 
 
-def fake_screens(tmp_path, physical, lid_closed, running):
-    """Fake vdisplay + ioreg for the auto-mode watcher."""
+def fake_auto(tmp_path, has_auto=True, starts=True, rc=3, state="off: a physical monitor is connected"):
+    """Fake vdisplay, launchctl and brew that log their calls; nothing real is touched."""
     fake = tmp_path / "fakebin"
     fake.mkdir(exist_ok=True)
-    calls = tmp_path / "vd-calls.log"
-    report = "" if physical is None else f"Non-built-in displays online: {physical} ({physical} physical, 0 vdisplay)"
+    calls = tmp_path / "calls.log"
+    up = tmp_path / "auto-up"
+    helptext = "vdisplay auto [options]" if has_auto else "vdisplay run [options]"
     (fake / "vdisplay").write_text(f"""#!/bin/sh
 echo "vdisplay $*" >> "{calls}"
-if [ "$1" = status ]; then echo "{report}"; exit {0 if running else 1}; fi
+case "$1" in
+  --help) echo "{helptext}";;
+  stop) rm -f "{up}";;
+  status) if [ -f "{up}" ]; then echo "vdisplay: running (pid 1), auto mode"; echo "  virtual display {state}"; exit {rc}; fi
+          echo "vdisplay: not running"; exit 1;;
+esac
 """)
-    (fake / "ioreg").write_text(f"""#!/bin/sh
-echo '  "AppleClamshellState" = {"Yes" if lid_closed else "No"}'
-""")
+    start = f'[ "$1" = bootstrap ] && touch "{up}"' if starts else ":"
+    (fake / "launchctl").write_text(f'#!/bin/sh\necho "launchctl $*" >> "{calls}"\n{start}\nexit 0\n')
+    (fake / "brew").write_text(f'#!/bin/sh\necho "brew $*" >> "{calls}"\nexit 0\n')
     for f in fake.iterdir():
         f.chmod(0o755)
-    return {"PATH": f"{fake}:{os.environ['PATH']}"}, calls
+    plist = tmp_path / "Library" / "LaunchAgents" / "com.jrmma412.vdisplay.auto.plist"
+    return {"PATH": f"{fake}:{os.environ['PATH']}"}, calls, plist, up
 
 
 @mac_only
-@pytest.mark.parametrize("physical,lid_closed,running,action", [
-    (0, True, False, "start"),     # lid closed, monitors gone
-    (0, True, True, None),         # already on
-    (2, True, True, "stop"),       # monitors back
-    (2, True, False, None),
-    (0, False, True, "stop"),      # lid open: the built-in screen is there
-    (0, False, False, None),
-    (None, True, False, None),     # unreadable report: change nothing
-])
-def test_mac_display_watch_decides(tmp_path, physical, lid_closed, running, action):
-    env, calls = fake_screens(tmp_path, physical, lid_closed, running)
-    assert run([MAC, "_display_watch", "once"], tmp_path, env=env).returncode == 0
-    done = [l.split()[1] for l in calls.read_text().splitlines() if l.split()[1] != "status"]
-    assert done == ([action] if action else [])
+def test_mac_display_auto_installs_login_item(tmp_path):
+    env, calls, plist, _ = fake_auto(tmp_path)
+    r = run([MAC, "display", "auto"], tmp_path, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "display: auto mode, virtual display off: a physical monitor is connected (starts at login)" in r.stdout
+    text = plist.read_text()
+    assert "<string>auto</string>" in text and "SuccessfulExit" in text
+    assert subprocess.run(["plutil", "-lint", str(plist)], capture_output=True).returncode == 0
+    log = calls.read_text()
+    assert log.index("vdisplay stop") < log.index("launchctl bootstrap")
+    assert "brew upgrade" not in log
+    assert run([MAC, "display", "status"], tmp_path, env=env).returncode == 0
 
 
 @mac_only
-def test_mac_display_off_ends_auto_mode(tmp_path):
-    env, _ = fake_vdisplay(tmp_path, 1)
-    plist = tmp_path / "Library" / "LaunchAgents" / "com.jrmma412.awake.display.plist"
+def test_mac_display_auto_will_not_upgrade_unasked(tmp_path):
+    env, calls, plist, _ = fake_auto(tmp_path, has_auto=False)
+    r = run([MAC, "display", "auto"], tmp_path, env=env, stdin=subprocess.DEVNULL)
+    assert r.returncode == 1 and "needs upgrading" in r.stdout
+    assert not plist.exists() and "brew upgrade" not in calls.read_text()
+
+
+@mac_only
+def test_mac_display_auto_upgrade_that_adds_nothing_fails(tmp_path):
+    env, calls, plist, _ = fake_auto(tmp_path, has_auto=False)
+    env["AWAKE_YES"] = "1"
+    r = run([MAC, "display", "auto"], tmp_path, env=env)
+    assert r.returncode == 1 and "still has no auto mode" in r.stdout
+    assert "brew upgrade --fetch-HEAD" in calls.read_text() and not plist.exists()
+
+
+@mac_only
+def test_mac_display_auto_removes_item_that_does_not_start(tmp_path):
+    env, _, plist, _ = fake_auto(tmp_path, starts=False)
+    r = run([MAC, "display", "auto"], tmp_path, env=env)
+    assert r.returncode == 1 and "did not start" in r.stdout and not plist.exists()
+
+
+@mac_only
+@pytest.mark.parametrize("args", [["display", "off"], ["display", "auto", "off"]])
+def test_mac_display_off_ends_auto_mode(tmp_path, args):
+    env, calls, plist, up = fake_auto(tmp_path)
+    assert run([MAC, "display", "auto"], tmp_path, env=env).returncode == 0
+    r = run([MAC, *args], tmp_path, env=env)
+    assert r.returncode == 0, r.stdout
+    assert not plist.exists() and not up.exists() and "launchctl bootout" in calls.read_text()
+
+
+@mac_only
+def test_mac_display_status_installed_but_not_running(tmp_path):
+    env, _, plist, _ = fake_auto(tmp_path)
     plist.parent.mkdir(parents=True)
     plist.write_text("x")
-    fake = tmp_path / "fakebin"
-    for name in ("launchctl", "brew"):   # never touch the real services
-        (fake / name).write_text("#!/bin/sh\nexit 0\n")
-        (fake / name).chmod(0o755)
-    assert "auto mode" in run([MAC, "display", "status"], tmp_path, env=env).stdout
-    assert run([MAC, "display", "off"], tmp_path, env=env).returncode == 0
-    assert not plist.exists()
+    assert "installed but not running" in run([MAC, "display", "status"], tmp_path, env=env).stdout
 
 
 @mac_only
@@ -1502,17 +1535,16 @@ def test_mac_display_auto_bad_argument(tmp_path):
 
 
 @mac_only
-@pytest.mark.parametrize("physical,lid_closed,running,action", [
-    (1, True, False, "start"),    # a KVM took one of the usual two
-    (1, True, True, None),
-    (2, True, True, "stop"),      # it came back
-    (3, True, True, "stop"),
-    (1, False, True, "stop"),     # lid open
-])
-def test_mac_display_watch_missing_monitor(tmp_path, physical, lid_closed, running, action):
-    env, calls = fake_screens(tmp_path, physical, lid_closed, running)
-    (tmp_path / ".awake").mkdir()
-    (tmp_path / ".awake" / "display-auto.monitors").write_text("2\n")
-    assert run([MAC, "_display_watch", "once"], tmp_path, env=env).returncode == 0
-    done = [l.split()[1] for l in calls.read_text().splitlines() if l.split()[1] != "status"]
-    assert done == ([action] if action else [])
+def test_mac_on_reports_managed_screen_saver(tmp_path):
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "defaults").write_text('#!/bin/sh\ncase "$*" in *managed*) echo 300;; *"-currentHost read"*) echo 0;; esac\n')
+    (fake / "caffeinate").write_text("#!/bin/sh\nexit 1\n")
+    for name in ("killall", "pgrep"):
+        (fake / name).write_text("#!/bin/sh\nexit 0\n")
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed" / "com.apple.screensaver.plist").write_text("x")
+    r = run([MAC, "on"], tmp_path, env={"PATH": f"{fake}:{os.environ['PATH']}"})
+    assert "management profile sets the screen saver to start after 300s" in r.stdout
