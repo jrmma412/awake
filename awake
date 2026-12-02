@@ -2,7 +2,7 @@
 # awake - keep your Mac awake with the screen on (like caffeinate, plus screen saver handling).
 # Run `awake help` for usage.
 zmodload zsh/datetime
-VERSION=1.15.2
+VERSION=1.16.0
 D=$HOME/.awake
 PIDF=$D/pid; SAVED=$D/idleTime; UNTIL=$D/until
 JPID=$D/jiggle.pid; JUNTIL=$D/jiggle.until; JMODE=$D/jiggle.mode
@@ -37,6 +37,9 @@ awake - keep your Mac awake with the screen on
   awake display      (optional add-on) a virtual display, so the Mac runs headless / lid closed without
                      an HDMI dummy plug. Installs the separate vdisplay tool (asks first) and starts it
                      now and at login. "awake display off" removes it, "awake display status" shows it
+  awake display auto the virtual display only while the lid is closed (or there is none), on AC, with
+                     no monitor connected; removed when one returns. Starts at login. Upgrades an older
+                     vdisplay (asks first). "awake display auto off" removes it
   awake clamshell    will closing the lid sleep this Mac? Shows lid and sleep state, and prints the
                      command to keep it awake with the lid closed (and to undo it). Only reads; you
                      run the printed sudo command yourself
@@ -83,6 +86,17 @@ fmt() {
     <->)   echo "${1}s";;
     *)     echo "unknown";;
   esac
+}
+
+# Screen saver delay forced by a management profile, if any. It overrides what awake writes.
+managed_idle() {
+  local base=${AWAKE_MANAGED_DIR:-/Library/Managed Preferences} f v
+  for f in "$base/$USER/com.apple.screensaver.plist" "$base/com.apple.screensaver.plist"; do
+    [[ -f $f ]] || continue
+    v=$(defaults read "${f%.plist}" idleTime 2>/dev/null)
+    [[ $v == <-> ]] && (( v > 0 )) && { echo $v; return 0; }
+  done
+  return 1
 }
 
 # Turn a duration like 90, 45s, 30m, 2h, 1h30m into whole seconds. Fails on anything else.
@@ -197,7 +211,14 @@ turn_on() {
   fi
   killall cfprefsd 2>/dev/null; sleep 0.3
   # A managed Mac (e.g. a work profile) can force the screen saver time; say so instead of pretending.
-  [[ $(cur) == 0 ]] || echo "awake: note: this Mac seems to manage the screen saver setting, so the screen saver may still start"
+  local forced saver="screen saver off"
+  if forced=$(managed_idle); then
+    saver="screen saver is managed"
+    echo "awake: note: a management profile sets the screen saver to start after ${forced}s; awake can't override that"
+  elif [[ $(cur) != 0 ]]; then
+    saver="screen saver may still start"
+    echo "awake: note: this Mac seems to manage the screen saver setting, so the screen saver may still start"
+  fi
   # d display, i idle, m disk, s system (AC). -u (declare user active) is only added with a
   # timer, because caffeinate gives -u its own short default timeout when no -t is set.
   local args=(-dims)
@@ -220,8 +241,8 @@ turn_on() {
     echo "awake: could not start caffeinate, so nothing is kept awake (screen saver setting put back)"; return 1
   fi
   unlock
-  if [[ -n $secs ]]; then echo "awake: ON for $(human $secs) (screen saver off, display/system kept awake)"
-  else echo "awake: ON until you run 'awake off' (screen saver off, display/system kept awake)"; fi
+  if [[ -n $secs ]]; then echo "awake: ON for $(human $secs) ($saver, display/system kept awake)"
+  else echo "awake: ON until you run 'awake off' ($saver, display/system kept awake)"; fi
 }
 
 turn_off() {
@@ -296,7 +317,9 @@ menu() {
     echo "---"
     display_line >/dev/null   # sets VD_LINE and VD_RC (not in a subshell, so they stick)
     local vl=${VD_LINE#display: }; echo "Virtual display: ${vl//virtual display /}"
-    if [[ $VD_RC == 0 || $VD_RC == 2 ]]; then
+    if [[ $vl == "auto mode"* ]]; then
+      echo "Turn off display auto mode | shell=$A param1=display param2=auto param3=off terminal=false refresh=true"
+    elif [[ $VD_RC == 0 || $VD_RC == 2 ]]; then
       echo "Remove virtual display | shell=$A param1=display param2=off terminal=false refresh=true"
     else
       echo "Add virtual display (also at login) | shell=$A param1=display param2=on terminal=false refresh=true"
@@ -607,6 +630,13 @@ display_line() {
   local b out info; VD_RC=
   b=$(vd_bin) || { VD_LINE="display: not installed (add it with 'awake display')"; echo "$VD_LINE"; return 0; }
   out=$("$b" status 2>/dev/null); VD_RC=$?
+  if [[ ${out%%$'\n'*} == *", auto mode" ]]; then
+    local why; why=$(echo "$out" | sed -n 's/^ *virtual display \(o[nf]*: .*\)/\1/p' | head -1)
+    [[ $VD_RC == 3 ]] && VD_RC=0   # waiting with the display off is healthy
+    if [[ $VD_RC == 2 ]]; then VD_LINE="display: auto mode, but macOS hasn't brought the virtual display online (run 'vdisplay status')"
+    else VD_LINE="display: auto mode, virtual display ${why}"; [[ -f $VDA_PLIST ]] && VD_LINE="$VD_LINE (starts at login)"; fi
+    echo "$VD_LINE"; return 0
+  fi
   info=$(echo "$out" | sed -n 's/^ *display id \([0-9]*\), \([^ ]*\) @ \([0-9.]*\)Hz.*/id \1, \2 @ \3Hz/p' | head -1)
   local login=""; vd_login && login=", starts at login"
   case $VD_RC in
@@ -614,6 +644,7 @@ display_line() {
     2) VD_LINE="display: running, but macOS hasn't brought the virtual display online (run 'vdisplay status')";;
     *) VD_LINE="display: OFF${login:+ (set to start at login)}";;
   esac
+  [[ -f $VDA_PLIST ]] && VD_LINE="$VD_LINE (auto mode is installed but not running; run 'awake display auto' again)"
   echo "$VD_LINE"
 }
 display_install() {
@@ -630,12 +661,116 @@ display_install() {
   "$brew" install "$VD_FORMULA" 2>/dev/null || "$brew" install --HEAD "$VD_FORMULA" || {
     echo "awake: vdisplay install failed. If the repo is private, sign in first: gh auth login && gh auth setup-git"; return 1; }
 }
+# ---- awake display auto: vdisplay's auto mode, started at login ----
+# vdisplay itself decides: the virtual display exists only while the lid is closed (or there is
+# none), the Mac is on AC and no physical monitor is online. awake only manages the login item.
+VDA_LABEL=com.jrmma412.vdisplay.auto
+VDA_PLIST=$HOME/Library/LaunchAgents/$VDA_LABEL.plist
+vd_has_auto() { "$1" --help 2>&1 | grep -q 'vdisplay auto'; }
+# Upgrade an older vdisplay that has no auto mode (asks first, like the install).
+display_upgrade() {
+  local brew; brew=$(brew_bin) || { echo "awake: this vdisplay has no auto mode; upgrade it first"; return 1; }
+  if [[ -z ${AWAKE_YES:-} ]]; then
+    [[ -t 0 ]] || { echo "awake: vdisplay needs upgrading; run 'awake display auto' in Terminal, or set AWAKE_YES=1"; return 1; }
+    local ans; read -r "ans?awake: this vdisplay has no auto mode. Upgrade it with Homebrew now? [Y/n] "
+    [[ -z $ans || $ans == [Yy]* ]] || { echo "awake: cancelled, nothing upgraded"; return 1; }
+  fi
+  echo "awake: upgrading vdisplay with Homebrew..."
+  "$brew" upgrade --fetch-HEAD "$VD_FORMULA" || { echo "awake: vdisplay upgrade failed"; return 1; }
+}
+vda_remove() {
+  launchctl bootout "gui/$UID/$VDA_LABEL" 2>/dev/null   # even with no file: it may still be loaded
+  [[ -f $VDA_PLIST ]] || return 0
+  rm -f "$VDA_PLIST" || { echo "awake: could not remove $VDA_PLIST"; return 1; }
+}
+display_auto() {
+  case ${1:-on} in
+    status)
+      if [[ -f $VDA_PLIST ]]; then echo "display auto: installed (starts at login)"; else echo "display auto: OFF"; fi
+      display_line; [[ $VD_RC == 2 ]] && return 1; return 0;;
+    off)
+      # Only auto mode: an always-on 'awake display' is left alone.
+      vda_remove || return 1
+      local vb; if vb=$(vd_bin) && [[ $("$vb" status 2>/dev/null) == *", auto mode"* ]]; then
+        "$vb" stop >/dev/null 2>&1 || { echo "awake: could not stop vdisplay auto mode"; return 1; }
+      fi
+      echo "awake: display auto OFF"; return 0;;
+    on) ;;
+    *) echo "usage: awake display auto [on|off|status]"; return 1;;
+  esac
+  display_install || return 1
+  local b brew; brew=$(brew_bin)
+  b=$(vd_bin) || { echo "awake: vdisplay not found after install"; return 1; }
+  local upgraded=0
+  if ! vd_has_auto "$b"; then
+    display_upgrade || return 1
+    upgraded=1
+    b=$(vd_bin) && vd_has_auto "$b" || { echo "awake: vdisplay still has no auto mode"; return 1; }
+  fi
+  local exe=${b//&/&amp;} log=${HOME//&/&amp;}/Library/Logs/vdisplay.log
+  exe=${exe//</&lt;}; log=${log//</&lt;}
+  local want
+  want=$(cat <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$VDA_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$exe</string><string>auto</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+PL
+)
+  # Already set up and running: leave it, so a live virtual display isn't dropped for nothing.
+  if (( ! upgraded )) && [[ -f $VDA_PLIST && $(<"$VDA_PLIST") == "$want" && $("$b" status 2>/dev/null) == *", auto mode"* ]]; then
+    display_line; echo "awake: display auto is already on"; return 0
+  fi
+  # Only one copy may run: end the always-on login item, an earlier auto item and any manual copy.
+  if vd_login; then
+    [[ -n $brew ]] && "$brew" services stop "$VD_FORMULA" >/dev/null 2>&1
+    vd_login && { echo "awake: could not remove the vdisplay login item ('brew services stop $VD_FORMULA')"; return 1; }
+  fi
+  vda_remove || return 1
+  local gone="no virtual display is set up now ('awake display on' for always-on)"
+  "$b" stop >/dev/null 2>&1 || { echo "awake: could not stop the running vdisplay; $gone"; return 1; }
+  mkdir -p "${VDA_PLIST:h}" "$HOME/Library/Logs"
+  print -r -- "$want" > "$VDA_PLIST"
+  chmod 644 "$VDA_PLIST"
+  launchctl enable "gui/$UID/$VDA_LABEL" 2>/dev/null   # in case it was disabled by hand
+  local i ok=0
+  for i in {1..5}; do   # bootstrap can race the bootout above
+    launchctl bootstrap "gui/$UID" "$VDA_PLIST" 2>/dev/null && { ok=1; break; }
+    sleep 0.5
+  done
+  (( ok )) || { rm -f "$VDA_PLIST"; echo "awake: could not start display auto (launchctl refused); $gone"; return 1; }
+  ok=0
+  for i in {1..30}; do
+    local st; st=$("$b" status 2>/dev/null)
+    [[ $st == *", auto mode"* && $st != *"off: starting"* ]] && { ok=1; break; }
+    sleep 0.2
+  done
+  (( ok )) || { vda_remove; echo "awake: vdisplay auto mode did not start (see ~/Library/Logs/vdisplay.log); removed it again, $gone"; return 1; }
+  display_line
+  echo "awake: display auto ON (starts at login). The virtual display appears only with the lid closed (or none), on AC, and no monitor."
+  echo "  It does not keep the Mac awake. 'awake display on' or 'awake display off' ends auto mode"
+}
+
 display() {
   local b brew; brew=$(brew_bin)
   case ${1:-on} in
     status) display_line; [[ $VD_RC == 2 ]] && return 1; return 0;;
+    auto) display_auto "${2:-on}";;
     on|start)
       display_install || return 1
+      vda_remove || return 1   # a manual choice ends auto mode
       b=$(vd_bin) || { echo "awake: vdisplay not found after install"; return 1; }
       if [[ -n $brew ]] && "$brew" list --formula vdisplay >/dev/null 2>&1; then
         "$b" stop >/dev/null 2>&1   # a copy started by hand would block the login service
@@ -649,6 +784,7 @@ display() {
       echo "  (a virtual screen for headless/lid-closed use; 'awake clamshell' shows whether the lid will sleep the Mac)"
       [[ $VD_RC == 0 ]];;
     off|stop)
+      vda_remove || return 1
       b=$(vd_bin) || { echo "awake: display add-on is not installed"; return 0; }
       local drc=0
       if vd_login && [[ -n $brew ]]; then "$brew" services stop "$VD_FORMULA" >/dev/null 2>&1 || drc=1; fi
@@ -658,7 +794,7 @@ display() {
       if (( drc )); then echo "awake: could not fully remove the virtual display (see 'awake display status' and 'vdisplay status')"; return 1; fi
       echo "awake: display OFF (virtual display removed, won't start at login). vdisplay itself stays installed"
       return 0;;
-    *) echo "usage: awake display [on|off|status]"; return 1;;
+    *) echo "usage: awake display [on|off|status|auto]"; return 1;;
   esac
 }
 
@@ -774,6 +910,7 @@ uninstall() {
   echo "  - remove the awake menu bar icon (if added)"
   jiggle_running && echo "  - stop the mouse jiggle"
   [[ -f $AGENT_PLIST ]] && echo "  - remove agent mode (the always-on login item)"
+  [[ -f $VDA_PLIST ]] && echo "  - stop vdisplay's auto mode and remove its login item"
   vd_bin >/dev/null && echo "  - keep vdisplay (the display add-on is a separate tool; remove it with: brew uninstall vdisplay)"
   if (( brewed )); then echo "  - run: brew uninstall awake"; else echo "  - delete $self"; fi
   echo "  - remove any PATH line awake added to ~/.zshrc / ~/.zprofile"
@@ -797,6 +934,7 @@ uninstall() {
   jiggle_off quiet
   rm -f "$sbdir/awake.5s.sh"
   [[ -f $AGENT_PLIST ]] && agent off
+  vda_remove
   local f t
   for f in ~/.zshrc ~/.zprofile; do
     if [[ -f $f ]] && grep -q "$MARK" "$f"; then
@@ -868,7 +1006,7 @@ case $1 in
   agent)      agent "${2:-on}";;
   jiggle)     shift; jiggle "$@";;
   clamshell)  clamshell "${2:-}";;
-  display)    display "${2:-on}";;
+  display)    display "${2:-on}" "${3:-}";;
   all)        shift; all "$@";;
   uninstall)  shift; uninstall "$@";;
   _restore)   lock && { running || restore; unlock; };;   # a newer 'awake on' has its own saved setting
