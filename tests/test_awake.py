@@ -1548,3 +1548,30 @@ def test_mac_on_reports_managed_screen_saver(tmp_path):
     (tmp_path / "managed" / "com.apple.screensaver.plist").write_text("x")
     r = run([MAC, "on"], tmp_path, env={"PATH": f"{fake}:{os.environ['PATH']}"})
     assert "management profile sets the screen saver to start after 300s" in r.stdout
+
+
+@mac_only
+def test_mac_display_auto_again_leaves_it_running(tmp_path):
+    env, calls, _, _ = fake_auto(tmp_path)
+    assert run([MAC, "display", "auto"], tmp_path, env=env).returncode == 0
+    calls.write_text("")
+    r = run([MAC, "display", "auto"], tmp_path, env=env)
+    assert r.returncode == 0 and "already on" in r.stdout
+    log = calls.read_text()
+    assert "bootout" not in log and "vdisplay stop" not in log
+
+
+@mac_only
+def test_mac_display_auto_off_leaves_always_on_display(tmp_path):
+    env, calls, _, _ = fake_auto(tmp_path)
+    assert run([MAC, "display", "auto", "off"], tmp_path, env=env).returncode == 0
+    log = calls.read_text() if calls.exists() else ""
+    assert "vdisplay stop" not in log and "brew" not in log
+
+
+@mac_only
+def test_mac_display_auto_menu_item(tmp_path):
+    env, _, _, _ = fake_auto(tmp_path)
+    assert run([MAC, "display", "auto"], tmp_path, env=env).returncode == 0
+    out = run([MAC, "_menu"], tmp_path, env=env).stdout
+    assert "Turn off display auto mode" in out and "Remove virtual display" not in out

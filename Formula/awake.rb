@@ -23,6 +23,7 @@ class Awake < Formula
       Optional always-on mode for agents/servers (display still sleeps and locks):  awake agent
       Lid closed on a MacBook? awake can't stop lid-close sleep; see:  awake clamshell
       Optional virtual display instead of an HDMI dummy plug (installs vdisplay):  awake display
+      Virtual display only when no monitor is connected:  awake display auto
       To remove everything later:  awake uninstall --all
       (or run `awake off` before `brew uninstall awake`)
     EOS
