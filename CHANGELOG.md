@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- macOS: `awake display auto` keeps the virtual display only while the lid is closed with no physical monitor,
+  so it no longer swallows windows when monitors are attached. Not yet verified on hardware.
+
 ## 1.15.2 (2026-11-24)
 
 macOS fixes. On Linux nothing works differently: `linux/awake` changes only its version number.

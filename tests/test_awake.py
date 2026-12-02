@@ -31,8 +31,22 @@ def awake_env(home, extra=None):
     return env
 
 
+def guard_launchctl(home, path):
+    """HOME is fake in tests, but launchd labels are global: without this, a test could unload the
+    real agent. A test's own fake launchctl (earlier on PATH) still wins."""
+    guard = Path(home) / "guardbin"
+    guard.mkdir(exist_ok=True)
+    (guard / "launchctl").write_text("#!/bin/sh\nexit 1\n")
+    (guard / "launchctl").chmod(0o755)
+    parts = path.split(os.pathsep)
+    at = next((i for i, p in enumerate(parts) if p in ("/bin", "/usr/bin")), len(parts))
+    return os.pathsep.join(parts[:at] + [str(guard)] + parts[at:])
+
+
 def run(cmd, home, **kw):
     env = awake_env(home, kw.pop("env", {}))
+    if sys.platform == "darwin":
+        env["PATH"] = guard_launchctl(home, env["PATH"])
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env=env, timeout=60, **kw)
 
 
@@ -1429,3 +1443,59 @@ def test_release_workflow_is_valid_and_guarded():
     assert "needs: [check, tests]" in text          # nothing is published before the tests pass
     assert text.count("contents: write") == 1       # only the publish job can write
     assert "scripts/pin-formula.sh" in text
+
+
+def fake_screens(tmp_path, physical, lid_closed, running):
+    """Fake vdisplay + ioreg for the auto-mode watcher."""
+    fake = tmp_path / "fakebin"
+    fake.mkdir(exist_ok=True)
+    calls = tmp_path / "vd-calls.log"
+    report = "" if physical is None else f"Non-built-in displays online: {physical} ({physical} physical, 0 vdisplay)"
+    (fake / "vdisplay").write_text(f"""#!/bin/sh
+echo "vdisplay $*" >> "{calls}"
+if [ "$1" = status ]; then echo "{report}"; exit {0 if running else 1}; fi
+""")
+    (fake / "ioreg").write_text(f"""#!/bin/sh
+echo '  "AppleClamshellState" = {"Yes" if lid_closed else "No"}'
+""")
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    return {"PATH": f"{fake}:{os.environ['PATH']}"}, calls
+
+
+@mac_only
+@pytest.mark.parametrize("physical,lid_closed,running,action", [
+    (0, True, False, "start"),     # lid closed, monitors gone
+    (0, True, True, None),         # already on
+    (2, True, True, "stop"),       # monitors back
+    (2, True, False, None),
+    (0, False, True, "stop"),      # lid open: the built-in screen is there
+    (0, False, False, None),
+    (None, True, False, None),     # unreadable report: change nothing
+])
+def test_mac_display_watch_decides(tmp_path, physical, lid_closed, running, action):
+    env, calls = fake_screens(tmp_path, physical, lid_closed, running)
+    assert run([MAC, "_display_watch", "once"], tmp_path, env=env).returncode == 0
+    done = [l.split()[1] for l in calls.read_text().splitlines() if l.split()[1] != "status"]
+    assert done == ([action] if action else [])
+
+
+@mac_only
+def test_mac_display_off_ends_auto_mode(tmp_path):
+    env, _ = fake_vdisplay(tmp_path, 1)
+    plist = tmp_path / "Library" / "LaunchAgents" / "com.jrmma412.awake.display.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("x")
+    fake = tmp_path / "fakebin"
+    for name in ("launchctl", "brew"):   # never touch the real services
+        (fake / name).write_text("#!/bin/sh\nexit 0\n")
+        (fake / name).chmod(0o755)
+    assert "auto mode" in run([MAC, "display", "status"], tmp_path, env=env).stdout
+    assert run([MAC, "display", "off"], tmp_path, env=env).returncode == 0
+    assert not plist.exists()
+
+
+@mac_only
+def test_mac_display_auto_bad_argument(tmp_path):
+    r = run([MAC, "display", "auto", "bogus"], tmp_path)
+    assert r.returncode == 1 and "usage: awake display auto" in r.stdout
