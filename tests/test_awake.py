@@ -1384,3 +1384,48 @@ def test_linux_display_bad_arguments(tmp_path, args):
     r = run([LINUX] + args, tmp_path, env=env)
     assert r.returncode == 1 and "usage: awake display" in r.stdout
     assert not calls.exists()
+
+
+# ---- release automation (scripts/pin-formula.sh, used by .github/workflows/release.yml) ----
+PIN = REPO / "scripts" / "pin-formula.sh"
+needs_bash = pytest.mark.skipif(sys.platform == "win32", reason="bash script")
+
+
+@needs_bash
+def test_pin_formula_changes_only_tag_and_revision(tmp_path):
+    before = (REPO / "Formula" / "awake.rb").read_text()
+    f = tmp_path / "awake.rb"
+    f.write_text(before)
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    r = subprocess.run(["bash", str(PIN), "v9.8.7", rev, str(f)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    after = f.read_text()
+    assert 'tag:      "v9.8.7",' in after and 'revision: "' + rev + '"' in after
+    changed = [(a, b) for a, b in zip(before.splitlines(), after.splitlines()) if a != b]
+    assert len(changed) == 2 and len(before.splitlines()) == len(after.splitlines())
+    assert not (tmp_path / "awake.rb.bak").exists()
+    # pinning again to the same release changes nothing
+    subprocess.run(["bash", str(PIN), "v9.8.7", rev, str(f)], check=True)
+    assert f.read_text() == after
+
+
+@needs_bash
+@pytest.mark.parametrize("tag,rev", [
+    ("1.2.3", "0123456789abcdef0123456789abcdef01234567"),
+    ("v1.2", "0123456789abcdef0123456789abcdef01234567"),
+    ("v1.2.3", "0123456"),
+    ("v1.2.3; rm -rf x", "0123456789abcdef0123456789abcdef01234567"),
+])
+def test_pin_formula_rejects_bad_input(tag, rev, tmp_path):
+    f = tmp_path / "awake.rb"
+    before = (REPO / "Formula" / "awake.rb").read_text()
+    f.write_text(before)
+    r = subprocess.run(["bash", str(PIN), tag, rev, str(f)], capture_output=True, text=True)
+    assert r.returncode != 0 and f.read_text() == before
+
+
+def test_release_workflow_is_valid_and_guarded():
+    text = (REPO / ".github" / "workflows" / "release.yml").read_text()
+    assert "needs: [check, tests]" in text          # nothing is published before the tests pass
+    assert text.count("contents: write") == 1       # only the publish job can write
+    assert "scripts/pin-formula.sh" in text

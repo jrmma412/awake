@@ -1,0 +1,86 @@
+# Runs when a version tag (vX.Y.Z) is pushed: tests on Linux and macOS, then the GitHub release
+# (notes from CHANGELOG.md), then the Homebrew formula on main is pointed at the tag.
+# "Run workflow" with a tag repeats it for an existing tag; steps already done are skipped.
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)release, e.g. v1.15.2"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      rev: ${{ steps.check.outputs.rev }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+      - id: check
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$TAG' is not a vX.Y.Z tag"; exit 1; }
+          for f in awake linux/awake; do
+            v=$(sed -n 's/^VERSION=//p' "$f")
+            [[ v$v == "$TAG" ]] || { echo "::error::$f says VERSION=$v but the tag is $TAG"; exit 1; }
+          done
+          for f in install.sh linux/install.sh; do
+            grep -Eq "^ *local REF=$TAG( |\$)" "$f" || { echo "::error::$f is not pinned to $TAG"; exit 1; }
+          done
+          grep -q "^## ${TAG#v} " CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## ${TAG#v}' section"; exit 1; }
+          rev=$(git rev-parse "$TAG^{commit}")
+          git merge-base --is-ancestor "$rev" origin/main || { echo "::error::$TAG is not on main"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+  tests:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest
+      - run: python -m pytest -v
+  publish:
+    needs: [check, tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "release $TAG already exists"; exit 0; fi
+          git show "$TAG:CHANGELOG.md" | awk -v h="## ${TAG#v} " 'index($0, h) == 1 {on = 1; next} on && /^## / {exit} on' > notes.md
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
+      - name: Point the Homebrew formula at the tag
+        env:
+          REV: ${{ needs.check.outputs.rev }}
+        run: |
+          scripts/pin-formula.sh "$TAG" "$REV"
+          if git diff --quiet -- Formula/awake.rb; then echo "formula already points at $TAG"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Formula: pin to $TAG" -- Formula/awake.rb
+          git push origin HEAD:main
