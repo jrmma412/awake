@@ -37,8 +37,9 @@ awake - keep your Mac awake with the screen on
   awake display      (optional add-on) a virtual display, so the Mac runs headless / lid closed without
                      an HDMI dummy plug. Installs the separate vdisplay tool (asks first) and starts it
                      now and at login. "awake display off" removes it, "awake display status" shows it
-  awake display auto the virtual display only while the lid is closed with no monitor attached,
-                     and off again when a monitor is back. "awake display auto off" removes it
+  awake display auto the virtual display only while the lid is closed and a monitor is missing (say a
+                     KVM took it), off again when it's back. It counts the monitors connected when you
+                     run it ("awake display auto on 2" sets the number). "awake display auto off" removes it
   awake clamshell    will closing the lid sleep this Mac? Shows lid and sleep state, and prints the
                      command to keep it awake with the lid closed (and to undo it). Only reads; you
                      run the printed sudo command yourself
@@ -639,29 +640,45 @@ display_install() {
 # and off again once a monitor is back or the lid is opened.
 VDA_LABEL=com.jrmma412.awake.display
 VDA_PLIST=$HOME/Library/LaunchAgents/$VDA_LABEL.plist
-VDA_OFF_AFTER=3   # polls in a row that must see a screen before removing the virtual one (KVMs flicker)
-# One decision. Prints on / off, or nothing if vdisplay's report can't be read (then change nothing).
-vd_wanted() {
-  local phys
-  phys=$("$1" status 2>/dev/null | sed -n 's/^Non-built-in displays online: .*(\([0-9]*\) physical.*/\1/p' | head -1)
-  [[ $phys == <-> ]] || return 1
-  if (( phys > 0 )) || [[ $(pm_flag AppleClamshellState) == no ]]; then echo off; else echo on; fi
+VDA_OFF_AFTER=3   # polls in a row that must see the screens back before removing the virtual one (KVMs flicker)
+VDA_AWAY_AFTER=5  # polls in a row (about 10s) a monitor must stay gone while others remain
+VDA_EXPECT=$D/display-auto.monitors   # how many physical monitors this desk normally has
+vd_physical() {
+  local n
+  n=$("$1" status 2>/dev/null | sed -n 's/^Non-built-in displays online: .*(\([0-9]*\) physical.*/\1/p' | head -1)
+  [[ $n == <-> ]] && echo $n
 }
-# The watcher. 'once' makes a single pass (and does not wait before turning off).
+# One decision. Prints: on (no screen at all), away (fewer monitors than usual, e.g. a KVM took
+# one), or off. Fails if vdisplay's report can't be read (then change nothing).
+vd_wanted() {
+  local phys usual
+  phys=$(vd_physical "$1") || return 1
+  usual=$(cat "$VDA_EXPECT" 2>/dev/null); [[ $usual == <-> ]] || usual=0
+  if [[ $(pm_flag AppleClamshellState) == no ]]; then echo off
+  elif (( phys == 0 )); then echo on
+  elif (( phys < usual )); then echo away
+  else echo off; fi
+}
+# The watcher. 'once' makes a single pass (without waiting for repeated readings).
 display_watch() {
-  local b want rc seen=0 need=$VDA_OFF_AFTER
-  [[ ${1:-} == once ]] && need=1
+  local b want rc back=0 gone=0 off_need=$VDA_OFF_AFTER away_need=$VDA_AWAY_AFTER
+  [[ ${1:-} == once ]] && off_need=1 away_need=1
   while true; do
     if b=$(vd_bin) && want=$(vd_wanted "$b"); then
       "$b" status >/dev/null 2>&1; rc=$?   # 1 = not running
-      if [[ $want == on ]]; then
-        seen=0
-        (( rc == 1 )) && { echo "$(date '+%F %T') no physical screen: virtual display on"; "$b" start >/dev/null 2>&1; }
-      elif (( rc != 1 )); then
-        (( ++seen >= need )) && { echo "$(date '+%F %T') screen available: virtual display off"; "$b" stop >/dev/null 2>&1; seen=0; }
-      else
-        seen=0
-      fi
+      case $want in
+        on|away)
+          back=0; (( ++gone ))
+          if (( rc == 1 )) && { [[ $want == on ]] || (( gone >= away_need )); }; then
+            echo "$(date '+%F %T') monitor missing: virtual display on"; "$b" start >/dev/null 2>&1
+          fi;;
+        off)
+          gone=0
+          if (( rc == 1 )); then back=0
+          elif (( ++back >= off_need )); then
+            echo "$(date '+%F %T') screens back: virtual display off"; "$b" stop >/dev/null 2>&1; back=0
+          fi;;
+      esac
     fi
     [[ ${1:-} == once ]] && return 0
     sleep 2
@@ -675,15 +692,21 @@ vda_remove() {
 display_auto() {
   case ${1:-on} in
     status)
-      if [[ -f $VDA_PLIST ]]; then echo "display auto: ON"; else echo "display auto: OFF"; fi
+      if [[ -f $VDA_PLIST ]]; then echo "display auto: ON (usual monitors: $(cat "$VDA_EXPECT" 2>/dev/null || echo 0))"; else echo "display auto: OFF"; fi
       display_line; return 0;;
     off) vda_remove || return 1; display off; return;;
     on) ;;
-    *) echo "usage: awake display auto [on|off|status]"; return 1;;
+    *) echo "usage: awake display auto [on [monitors]|off|status]"; return 1;;
   esac
   display_install || return 1
   local b brew; b=$(vd_bin) || { echo "awake: vdisplay not found after install"; return 1; }
-  vd_wanted "$b" >/dev/null || { echo "awake: this vdisplay doesn't report physical screens; upgrade it first"; return 1; }
+  local usual
+  usual=$(vd_physical "$b") || { echo "awake: this vdisplay doesn't report physical screens; upgrade it first"; return 1; }
+  if [[ -n ${2:-} ]]; then
+    [[ $2 == <-> ]] || { echo "usage: awake display auto on [monitors]"; return 1; }
+    usual=$2
+  fi
+  echo $usual > "$VDA_EXPECT"
   # The always-on login item would fight the watcher.
   if vd_login && brew=$(brew_bin); then
     "$brew" services stop "$VD_FORMULA" >/dev/null 2>&1 || { echo "awake: could not stop the vdisplay login item"; return 1; }
@@ -713,7 +736,7 @@ PL
     sleep 0.5
   done
   (( ok )) || { rm -f "$VDA_PLIST"; echo "awake: could not start display auto (launchctl refused)"; return 1; }
-  echo "awake: display auto ON (virtual display only while the lid is closed with no monitor; starts at login)"
+  echo "awake: display auto ON, usual monitors: $usual (virtual display only while the lid is closed and one is missing; starts at login)"
   echo "  'awake display on' or 'awake display off' ends auto mode"
 }
 
@@ -721,7 +744,7 @@ display() {
   local b brew; brew=$(brew_bin)
   case ${1:-on} in
     status) display_line; [[ $VD_RC == 2 ]] && return 1; return 0;;
-    auto) display_auto "${2:-on}";;
+    auto) display_auto "${2:-on}" "${3:-}";;
     on|start)
       vda_remove || return 1   # a manual choice ends auto mode
       display_install || return 1
@@ -960,7 +983,7 @@ case $1 in
   agent)      agent "${2:-on}";;
   jiggle)     shift; jiggle "$@";;
   clamshell)  clamshell "${2:-}";;
-  display)    display "${2:-on}" "${3:-}";;
+  display)    display "${2:-on}" "${3:-}" "${4:-}";;
   _display_watch) display_watch "${2:-}";;
   all)        shift; all "$@";;
   uninstall)  shift; uninstall "$@";;

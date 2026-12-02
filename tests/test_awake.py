@@ -1499,3 +1499,20 @@ def test_mac_display_off_ends_auto_mode(tmp_path):
 def test_mac_display_auto_bad_argument(tmp_path):
     r = run([MAC, "display", "auto", "bogus"], tmp_path)
     assert r.returncode == 1 and "usage: awake display auto" in r.stdout
+
+
+@mac_only
+@pytest.mark.parametrize("physical,lid_closed,running,action", [
+    (1, True, False, "start"),    # a KVM took one of the usual two
+    (1, True, True, None),
+    (2, True, True, "stop"),      # it came back
+    (3, True, True, "stop"),
+    (1, False, True, "stop"),     # lid open
+])
+def test_mac_display_watch_missing_monitor(tmp_path, physical, lid_closed, running, action):
+    env, calls = fake_screens(tmp_path, physical, lid_closed, running)
+    (tmp_path / ".awake").mkdir()
+    (tmp_path / ".awake" / "display-auto.monitors").write_text("2\n")
+    assert run([MAC, "_display_watch", "once"], tmp_path, env=env).returncode == 0
+    done = [l.split()[1] for l in calls.read_text().splitlines() if l.split()[1] != "status"]
+    assert done == ([action] if action else [])

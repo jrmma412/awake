@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- macOS: `awake display auto` keeps the virtual display only while the lid is closed with no physical monitor,
-  so it no longer swallows windows when monitors are attached. Not yet verified on hardware.
+- macOS: `awake display auto` keeps the virtual display only while the lid is closed and a physical monitor is
+  missing (none left, or fewer than usual), so it no longer swallows windows when monitors are attached. Not yet verified on hardware.
 
 ## 1.15.2 (2026-11-24)
 
