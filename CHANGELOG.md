@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.16.1 (2026-12-02)
+
+- macOS: `awake display auto` no longer prints a stray `st=...` block while waiting for auto mode to start.
+- Linux: only the version number changes.
+
 ## 1.16.0 (2026-12-02)
 
 - macOS: `awake display auto` runs vdisplay's auto mode at login: the virtual display exists only while the lid

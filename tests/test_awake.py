@@ -1575,3 +1575,17 @@ def test_mac_display_auto_menu_item(tmp_path):
     assert run([MAC, "display", "auto"], tmp_path, env=env).returncode == 0
     out = run([MAC, "_menu"], tmp_path, env=env).stdout
     assert "Turn off display auto mode" in out and "Remove virtual display" not in out
+
+
+@mac_only
+def test_mac_display_auto_prints_nothing_stray_while_starting(tmp_path):
+    env, _, _, up = fake_auto(tmp_path)
+    vd = tmp_path / "fakebin" / "vdisplay"
+    seen = tmp_path / "seen"
+    # The first status after the start still says "starting", so the wait loop goes round again.
+    vd.write_text(vd.read_text().replace('status) if [ -f "%s" ]; then' % up,
+        'status) if [ -f "%s" ] && [ ! -f "%s" ]; then touch "%s"; echo "vdisplay: running (pid 1), auto mode"; '
+        'echo "  virtual display off: starting"; exit 3; fi\n          if [ -f "%s" ]; then' % (up, seen, seen, up)))
+    r = run([MAC, "display", "auto"], tmp_path, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert seen.exists() and "st=" not in r.stdout
