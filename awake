@@ -2,7 +2,7 @@
 # awake - keep your Mac awake with the screen on (like caffeinate, plus screen saver handling).
 # Run `awake help` for usage.
 zmodload zsh/datetime
-VERSION=1.16.0
+VERSION=1.16.1
 D=$HOME/.awake
 PIDF=$D/pid; SAVED=$D/idleTime; UNTIL=$D/until
 JPID=$D/jiggle.pid; JUNTIL=$D/jiggle.until; JMODE=$D/jiggle.mode
@@ -752,8 +752,9 @@ PL
   done
   (( ok )) || { rm -f "$VDA_PLIST"; echo "awake: could not start display auto (launchctl refused); $gone"; return 1; }
   ok=0
+  local st   # declared outside the loop: zsh prints a variable that is declared again
   for i in {1..30}; do
-    local st; st=$("$b" status 2>/dev/null)
+    st=$("$b" status 2>/dev/null)
     [[ $st == *", auto mode"* && $st != *"off: starting"* ]] && { ok=1; break; }
     sleep 0.2
   done
