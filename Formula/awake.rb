@@ -2,8 +2,8 @@ class Awake < Formula
   desc "Keep your Mac awake with the screen on, like caffeinate"
   homepage "https://github.com/jrmma412/awake"
   url "https://github.com/jrmma412/awake.git",
-      tag:      "v1.16.0",
-      revision: "e3a9639b412088dffb14fa19b26aa0c54080afdd"
+      tag:      "v1.16.1",
+      revision: "67499f8c36bafa4141352ce5e4f2b52532a14ec5"
   license "MIT"
   head "https://github.com/jrmma412/awake.git", branch: "main"
 
