@@ -227,7 +227,9 @@ turn_on() {
   # d display, i idle, m disk, s system (AC). -u (declare user active) is only added with a
   # timer, because caffeinate gives -u its own short default timeout when no -t is set.
   local args=(-dims)
-  if [[ -n $secs ]]; then args=(-dimsu -t "$secs"); echo $(( EPOCHSECONDS + secs )) > "$UNTIL"; fi
+  if [[ -n $secs ]]; then args=(-dimsu -t "$secs")
+    [[ -n $INTERNAL ]] && args=(-dims -t "$secs")   # resuming: don't light up a sleeping display
+    echo $(( EPOCHSECONDS + secs )) > "$UNTIL"; fi
   # Values are passed as arguments, never spliced into the command string.
   # The background process restores the screen saver only if the pid file is still its own
   # (so `awake off` / a newer `awake` that already handled things is never undone).
@@ -310,7 +312,10 @@ menu() {
   echo "---"
   echo "$st"
   if pause_read; then pause_status
-  elif [[ -f $AGENT_PLIST ]]; then echo "Agent mode: on (system stays awake, screen locks)"; fi
+  elif [[ -f $AGENT_PLIST ]]; then
+    if agent_running; then echo "Agent mode: on (system stays awake, screen locks)"
+    else echo "Agent mode: installed but not running"; fi
+  fi
   echo "---"
   if [[ $st == ON* ]]; then
     echo "Turn off | shell=$A param1=off terminal=false refresh=true"
@@ -947,9 +952,16 @@ pause_watching() {
 pause_watch() {
   nohup zsh -c '
     zmodload zsh/datetime
-    f=$1; token=$2; self=$3; resume=$4
+    f=$1; token=$2; self=$3; resume=$4; gone=0
     while [[ -f $f && $(<"$f") == "$token" ]]; do
-      (( EPOCHSECONDS >= resume )) && "$self" _resume
+      if [[ ! -x $self ]]; then   # a few minutes covers a Homebrew upgrade
+        (( ++gone > 150 )) && { echo "awake is gone from $self; pause timer stopped"; break; }
+      elif (( EPOCHSECONDS >= resume )); then
+        gone=0
+        # A background wake (Power Nap) reports no Graphics: wait for a real wake.
+        caps=$(pmset -g systemstate 2>/dev/null)
+        [[ $caps == *Capabilities* && $caps != *Graphics* ]] || "$self" _resume
+      fi
       sleep 2
     done
   ' awake-pause-watch "$PAUSE" "$(<"$PAUSE")" "$SELF" "$1" >>"$D/pause.log" 2>&1 &
@@ -979,21 +991,24 @@ pause_status() {
   if pause_watching; then
     echo "paused until $(clock $P_RESUME), then back on: ${back:-nothing (timers end first)}"
   else
-    echo "pause: interrupted (restart?); run 'awake resume' to bring back: ${back:-nothing (timers are over)}"
+    echo "pause: not finished (restart or failed resume); run 'awake resume' to bring back: ${back:-nothing (timers are over)}"
   fi
 }
 
-# A part was turned on or off by hand: forget the pause so nothing comes back behind the user's back.
+# A part is being turned on or off by hand: forget the pause so nothing comes back behind the user's
+# back. The pause lock is then held until this command exits, so a pause or an automatic resume can't
+# run in the middle of it. Agent mode wasn't what the user asked to change, so it is started again.
 takeover() {
-  [[ -n $INTERNAL ]] && return 0
+  [[ -n $INTERNAL || -n $HAVE_PLOCK ]] && return 0
+  plock || return 1
   rm -f "$PERR"
   [[ -f $PAUSE ]] || return 0
-  plock || return 1
   local agent=0; pause_read && agent=$P_AGENT
   rm -f "$PAUSE" "$PWATCH"
-  punlock
-  echo "awake: pause cancelled; nothing will come back by itself"
-  (( agent )) && ! agent_running && echo "  (agent mode was paused: it starts at your next login, or now with 'awake agent'; 'awake agent off' removes it)"
+  echo "awake: pause cancelled; keep-awake and jiggle won't come back by themselves"
+  if (( agent )) && [[ -f $AGENT_PLIST ]] && ! agent_loaded; then
+    launchctl bootstrap "gui/$UID" "$AGENT_PLIST" 2>/dev/null || echo "awake: could not restart agent mode; run 'awake agent'"
+  fi
   return 0
 }
 
@@ -1006,7 +1021,11 @@ pause_cmd() {
   plock || return 1
   # Start from an earlier pause (so pausing again just moves the resume time), then add what is on now.
   local keep=- jig=- mode=normal agent=0 old=""
-  if pause_read; then keep=$P_KEEP; jig=$P_JIG; mode=$P_MODE; agent=$P_AGENT; old=$(<"$PAUSE"); fi
+  local stale=0 oldresume=0
+  if pause_read; then
+    if pause_watching; then keep=$P_KEEP; jig=$P_JIG; mode=$P_MODE; agent=$P_AGENT; old=$(<"$PAUSE"); oldresume=$P_RESUME
+    else stale=1; fi   # left by a restart or a failed resume: don't bring that back later by surprise
+  fi
   if running; then keep=0; [[ -f $UNTIL ]] && keep=$(<"$UNTIL"); fi
   if jiggle_running; then
     jig=0; [[ -f $JUNTIL ]] && jig=$(<"$JUNTIL")
@@ -1020,8 +1039,8 @@ pause_cmd() {
   rm -f "$PERR"
   # Save and start the watcher before stopping anything: never turn things off without a way back.
   echo "$resume $keep $jig $mode $agent" > "$PAUSE"
-  if ! pause_watch $resume; then
-    if [[ -n $old ]]; then echo "$old" > "$PAUSE"; else rm -f "$PAUSE" "$PWATCH"; fi
+  if ! pause_read || ! pause_watch $resume; then
+    if [[ -n $old ]]; then echo "$old" > "$PAUSE"; pause_watch $oldresume; else rm -f "$PAUSE" "$PWATCH"; fi
     punlock; echo "awake: could not start the pause timer; nothing was changed"; return 1
   fi
   local rc=0
@@ -1036,6 +1055,7 @@ pause_cmd() {
   INTERNAL=
   pause_read
   punlock
+  (( stale )) && echo "awake: dropped an earlier pause that never finished"
   echo "awake: paused until $(clock $resume) ($(human $secs)); the Mac can sleep and lock as usual"
   local back; back=$(pause_parts $resume)
   echo "  then back on: ${back:-nothing (the timers end before the pause does)}"
@@ -1067,6 +1087,13 @@ resume_cmd() {
   fi
   if (( P_AGENT )) && [[ -f $AGENT_PLIST ]]; then agent on || failed+=("agent mode"); fi
   INTERNAL=
+  if (( $#failed )); then
+    local k=- j=- a=0   # no watcher: only a manual 'awake resume' retries these
+    (( ${failed[(I)keep-awake]} )) && k=$P_KEEP
+    (( ${failed[(I)jiggle]} )) && j=$P_JIG
+    (( ${failed[(I)agent mode]} )) && a=1
+    echo "$P_RESUME $k $j $P_MODE $a" > "$PAUSE"
+  fi
   punlock
   if (( $#failed )); then
     echo "${(j:, :)failed} did not come back (at $(clock $EPOCHSECONDS))" > "$PERR"
