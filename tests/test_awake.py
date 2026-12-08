@@ -1716,6 +1716,7 @@ def test_mac_pause_is_cancelled_by_turning_things_off(paused_mac, args):
     # agent mode comes back unless the command removes it
     removes = "agent" in args or "all" in args
     assert m.agent.exists() != removes and m.plist.exists() != removes
+    assert "has been restarted" in r.stdout
     assert "paused" not in m("status").stdout
     assert "not paused" in m("resume").stdout and not m.on("pid")
 
@@ -1825,3 +1826,18 @@ def test_mac_menu_does_not_claim_a_stopped_agent_is_on(paused_mac):
     assert m("agent").returncode == 0
     m.agent.unlink()
     assert "Agent mode: installed but not running" in m("_menu").stdout
+
+
+@mac_only
+def test_mac_failed_automatic_resume_is_not_retried(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0 and m("pause", "2s").returncode == 0
+    watcher = int((m.d / "pause.pid").read_text())
+    (m.tmp / "fakebin" / "caffeinate").write_text("#!/bin/sh\nexit 1\n")
+
+    def gone():
+        return subprocess.run(["ps", "-p", str(watcher)], capture_output=True).returncode != 0
+
+    assert m.wait(gone), (m.d / "pause.log").read_text()
+    assert (m.d / "pause.log").read_text().count("did not come back") == 1
+    assert "pause: not finished" in m("status").stdout

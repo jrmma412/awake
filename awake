@@ -952,15 +952,20 @@ pause_watching() {
 pause_watch() {
   nohup zsh -c '
     zmodload zsh/datetime
-    f=$1; token=$2; self=$3; resume=$4; gone=0
+    f=$1; token=$2; self=$3; resume=$4; gone=0; dark=0; last=0
     while [[ -f $f && $(<"$f") == "$token" ]]; do
       if [[ ! -x $self ]]; then   # a few minutes covers a Homebrew upgrade
         (( ++gone > 150 )) && { echo "awake is gone from $self; pause timer stopped"; break; }
-      elif (( EPOCHSECONDS >= resume )); then
+      else
         gone=0
-        # A background wake (Power Nap) reports no Graphics: wait for a real wake.
-        caps=$(pmset -g systemstate 2>/dev/null)
-        [[ $caps == *Capabilities* && $caps != *Graphics* ]] || "$self" _resume
+        if (( EPOCHSECONDS >= resume )); then
+          # A background wake (Power Nap) reports no Graphics: wait for a real wake. A Mac that stays
+          # up for 5 minutes without it is not napping, so resume anyway. Sleeping restarts the count.
+          (( EPOCHSECONDS - last > 10 )) && dark=0
+          last=$EPOCHSECONDS
+          caps=$(pmset -g systemstate 2>/dev/null)
+          if [[ $caps != *Capabilities* || $caps == *Graphics* ]] || (( ++dark > 150 )); then "$self" _resume; fi
+        fi
       fi
       sleep 2
     done
@@ -1007,7 +1012,9 @@ takeover() {
   rm -f "$PAUSE" "$PWATCH"
   echo "awake: pause cancelled; keep-awake and jiggle won't come back by themselves"
   if (( agent )) && [[ -f $AGENT_PLIST ]] && ! agent_loaded; then
-    launchctl bootstrap "gui/$UID" "$AGENT_PLIST" 2>/dev/null || echo "awake: could not restart agent mode; run 'awake agent'"
+    if launchctl bootstrap "gui/$UID" "$AGENT_PLIST" 2>/dev/null || agent_loaded; then
+      echo "  agent mode was paused too and has been restarted ('awake agent off' stops it)"
+    else echo "awake: could not restart agent mode; run 'awake agent'"; fi
   fi
   return 0
 }
@@ -1088,11 +1095,11 @@ resume_cmd() {
   if (( P_AGENT )) && [[ -f $AGENT_PLIST ]]; then agent on || failed+=("agent mode"); fi
   INTERNAL=
   if (( $#failed )); then
-    local k=- j=- a=0   # no watcher: only a manual 'awake resume' retries these
+    local k=- j=- a=0   # resume time 0: no longer the watcher's pause, so only a manual 'awake resume' retries
     (( ${failed[(I)keep-awake]} )) && k=$P_KEEP
     (( ${failed[(I)jiggle]} )) && j=$P_JIG
     (( ${failed[(I)agent mode]} )) && a=1
-    echo "$P_RESUME $k $j $P_MODE $a" > "$PAUSE"
+    echo "0 $k $j $P_MODE $a" > "$PAUSE"
   fi
   punlock
   if (( $#failed )); then
