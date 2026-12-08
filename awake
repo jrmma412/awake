@@ -2,10 +2,11 @@
 # awake - keep your Mac awake with the screen on (like caffeinate, plus screen saver handling).
 # Run `awake help` for usage.
 zmodload zsh/datetime
-VERSION=1.16.1
+VERSION=1.17.0
 D=$HOME/.awake
 PIDF=$D/pid; SAVED=$D/idleTime; UNTIL=$D/until
 JPID=$D/jiggle.pid; JUNTIL=$D/jiggle.until; JMODE=$D/jiggle.mode
+PAUSE=$D/pause; PWATCH=$D/pause.pid; PLOCK=$D/pause.lock; PERR=$D/pause.error
 JIGGLE_EVERY=30   # seconds of no mouse/keyboard activity before a jiggle
 SELF=${0:a}   # absolute path, symlinks NOT resolved (keeps working across Homebrew upgrades)
 mkdir -p "$D" && chmod 700 "$D"
@@ -20,6 +21,9 @@ awake - keep your Mac awake with the screen on
   awake until 5pm    turn on until a clock time (5pm, 5:30pm, 17:30; tomorrow if already past).
                      Also works as: awake jiggle until 5pm / awake all until 5pm
   awake toggle       switch on/off
+  awake pause 1h     stop keep-awake, jiggle and agent mode for a while, then bring back what was on
+                     (also: awake pause until 1pm). Timers keep their original end time, so the pause
+                     counts toward them. "awake resume" ends it early
   awake status       show whether it is on, and time left
   awake menubar      (optional) menu bar icon, uses the SwiftBar app;  "awake menubar off" removes it,
                      "awake menubar quit" hides it until next login (both also in the icon's menu)
@@ -181,7 +185,7 @@ restore() {
 # Waits up to ~6s; a lock left by a crashed command is taken over after a minute.
 HAVE_LOCK=
 # (A trap set inside a function would fire when the function returns, so it is set once here.)
-trap '[[ -n $HAVE_LOCK ]] && rmdir "$D/lock" 2>/dev/null' EXIT
+trap '[[ -n $HAVE_LOCK ]] && rmdir "$D/lock" 2>/dev/null; [[ -n $HAVE_PLOCK ]] && rmdir "$PLOCK" 2>/dev/null' EXIT
 # Ctrl-C / kill: exit normally so the EXIT trap above still releases the lock.
 trap 'exit 130' INT; trap 'exit 143' TERM HUP
 lock() {
@@ -197,6 +201,7 @@ unlock() { [[ -n $HAVE_LOCK ]] && rmdir "$D/lock" 2>/dev/null; HAVE_LOCK=; }
 
 turn_on() {
   local secs=$1
+  takeover || return 1
   lock || return 1
   if running; then echo "awake: already on"; unlock; return 0; fi
   # Leftover state from a crash or reboot: restore the real original first, so we never
@@ -246,6 +251,7 @@ turn_on() {
 }
 
 turn_off() {
+  takeover || return 1
   lock || return 1
   if running; then
     local p; p=$(<"$PIDF")
@@ -272,7 +278,8 @@ show_status() {
   else
     echo "OFF (screen saver $(fmt "$(cur)"))"
   fi
-  jiggle_running && jiggle_status   # last, so the menu's first-line read of the main status still works
+  jiggle_running && jiggle_status   # after the main line, so the menu's first-line read of it still works
+  pause_status
   vd_bin >/dev/null && display_line   # only when the display add-on (vdisplay) is installed
   # Easy to forget once set, and it drains a battery with the lid closed: always mention it.
   [[ $(sleep_disabled) == yes ]] && echo "clamshell: system sleep is disabled (pmset disablesleep 1); see 'awake clamshell'"
@@ -302,7 +309,8 @@ menu() {
   if [[ $st == ON* ]]; then echo "☕"; else echo "💤"; fi
   echo "---"
   echo "$st"
-  [[ -f $AGENT_PLIST ]] && echo "Agent mode: on (system stays awake, screen locks)"
+  if pause_read; then pause_status
+  elif [[ -f $AGENT_PLIST ]]; then echo "Agent mode: on (system stays awake, screen locks)"; fi
   echo "---"
   if [[ $st == ON* ]]; then
     echo "Turn off | shell=$A param1=off terminal=false refresh=true"
@@ -469,6 +477,7 @@ jiggle_status() {
   fi
 }
 jiggle_off() {
+  takeover || return 1
   lock || return 1
   if jiggle_running; then
     local p; p=$(<"$JPID")
@@ -493,6 +502,7 @@ jiggle() {
     on) [[ -z $2 ]] || secs=$(parse_dur "$2") || { echo "awake: bad time '$2' (try 30m, 2h, 1h30m)"; return 1; };;
     *) secs=$(parse_dur "$arg") || { echo "usage: awake jiggle [simple|random] [time|on|off|toggle|status]"; return 1; };;
   esac
+  takeover || return 1
   if jiggle_running; then
     if [[ -n $explicit ]]; then jiggle_off quiet   # "jiggle random" / "jiggle simple" while on: switch mode
     else echo "awake: jiggle is already on (use 'awake jiggle simple' or 'awake jiggle random' to switch mode, or 'awake jiggle off' to stop)"; return 0; fi
@@ -553,7 +563,9 @@ agent_loaded() { launchctl print "gui/$UID/$AGENT_LABEL" >/dev/null 2>&1; }
 agent_running() { launchctl print "gui/$UID/$AGENT_LABEL" 2>/dev/null | grep -Eq '^[[:space:]]*pid = [0-9]+'; }
 agent_status() {
   if [[ ! -f $AGENT_PLIST ]]; then echo "agent mode: not installed (add it with 'awake agent')"; return 0; fi
-  if agent_running; then
+  if ! agent_running && pause_read && (( P_AGENT )); then
+    echo "agent mode: paused"
+  elif agent_running; then
     echo "agent mode: ON (system kept awake 24/7 and after restarts; display sleeps and the screen locks normally)"
   else
     echo "agent mode: installed but not running; run 'awake agent' again to restart it"
@@ -563,6 +575,7 @@ agent() {
   case ${1:-on} in
     status) agent_status; return 0;;
     off)
+      takeover || return 1
       if [[ -f $AGENT_PLIST ]]; then
         launchctl bootout "gui/$UID/$AGENT_LABEL" 2>/dev/null
         rm -f "$AGENT_PLIST" && echo "awake: agent mode removed (normal sleep settings apply again)" \
@@ -574,6 +587,7 @@ agent() {
     on) ;;
     *) echo "usage: awake agent [on|off|status]"; return 1;;
   esac
+  takeover || return 1
   mkdir -p "${AGENT_PLIST:h}"
   # Fixed contents; no user input is written into the plist.
   cat > "$AGENT_PLIST" <<PL
@@ -892,6 +906,175 @@ all() {
   return $rc
 }
 
+# ---- pause: awake pause <time> / awake resume ----
+# Stops keep-awake, jiggle and agent mode, remembers what was on, and brings it back later. Saved in
+# one line: resume-time keep jiggle jiggle-mode agent. For keep and jiggle, "-" means it was off,
+# 0 means on with no timer, and any other number is the time its timer ends (unchanged by the pause).
+# Agent mode is only unloaded, its login item stays, so a restart can never lose it.
+HAVE_PLOCK=
+INTERNAL=   # set while pause/resume themselves turn parts off and on
+
+plock() {
+  local i
+  for i in {1..100}; do
+    if mkdir "$PLOCK" 2>/dev/null; then HAVE_PLOCK=1; return 0; fi
+    [[ -n $(find "$PLOCK" -maxdepth 0 -mmin +1 2>/dev/null) ]] && rmdir "$PLOCK" 2>/dev/null
+    sleep 0.1
+  done
+  echo "awake: busy (a pause or resume is running), try again"; return 1
+}
+punlock() { [[ -n $HAVE_PLOCK ]] && rmdir "$PLOCK" 2>/dev/null; HAVE_PLOCK=; }
+
+# Load the saved pause into P_RESUME P_KEEP P_JIG P_MODE P_AGENT. Fails if there is none (or it is damaged).
+pause_read() {
+  [[ -f $PAUSE ]] || return 1
+  local -a f; f=(${=$(<"$PAUSE")})
+  (( $#f == 5 )) || return 1
+  [[ $f[1] == <-> && $f[2] == (-|<->) && $f[3] == (-|<->) && $f[4] == (normal|random) && $f[5] == (0|1) ]] || return 1
+  P_RESUME=$f[1]; P_KEEP=$f[2]; P_JIG=$f[3]; P_MODE=$f[4]; P_AGENT=$f[5]
+}
+
+pause_watching() {
+  [[ -f $PWATCH ]] || return 1
+  local p; p=$(<"$PWATCH")
+  [[ $p == <-> ]] || return 1
+  [[ $(ps -p "$p" -o command= 2>/dev/null) == *awake-pause-watch* ]]
+}
+
+# Background process that resumes when the time comes. It compares against the clock rather than
+# sleeping the whole length, so time the Mac spends asleep counts. It exits as soon as the saved
+# pause is gone or has been replaced.
+pause_watch() {
+  nohup zsh -c '
+    zmodload zsh/datetime
+    f=$1; token=$2; self=$3; resume=$4
+    while [[ -f $f && $(<"$f") == "$token" ]]; do
+      (( EPOCHSECONDS >= resume )) && "$self" _resume
+      sleep 2
+    done
+  ' awake-pause-watch "$PAUSE" "$(<"$PAUSE")" "$SELF" "$1" >>"$D/pause.log" 2>&1 &
+  echo $! > "$PWATCH"
+  local i; for i in {1..20}; do pause_watching && return 0; sleep 0.1; done
+  return 1
+}
+
+clock() { date -r "$1" '+%-I:%M %p'; }
+
+# "keep-awake (until 5:00 PM), jiggle, agent mode" for the loaded pause, as of time $1:
+# parts whose timer is over by then are left out.
+pause_parts() {
+  local -a p=()
+  [[ $P_KEEP == 0 ]] && p+=("keep-awake")
+  [[ $P_KEEP == <1-> ]] && (( P_KEEP > $1 )) && p+=("keep-awake (until $(clock $P_KEEP))")
+  [[ $P_JIG == 0 ]] && p+=("jiggle")
+  [[ $P_JIG == <1-> ]] && (( P_JIG > $1 )) && p+=("jiggle (until $(clock $P_JIG))")
+  (( P_AGENT )) && p+=("agent mode")
+  echo "${(j:, :)p}"
+}
+
+pause_status() {
+  [[ -f $PERR ]] && echo "pause: the last resume had a problem: $(<"$PERR")"
+  pause_read || return 0
+  local back; back=$(pause_parts $(( P_RESUME > EPOCHSECONDS ? P_RESUME : EPOCHSECONDS )))
+  if pause_watching; then
+    echo "paused until $(clock $P_RESUME), then back on: ${back:-nothing (timers end first)}"
+  else
+    echo "pause: interrupted (restart?); run 'awake resume' to bring back: ${back:-nothing (timers are over)}"
+  fi
+}
+
+# A part was turned on or off by hand: forget the pause so nothing comes back behind the user's back.
+takeover() {
+  [[ -n $INTERNAL ]] && return 0
+  rm -f "$PERR"
+  [[ -f $PAUSE ]] || return 0
+  plock || return 1
+  local agent=0; pause_read && agent=$P_AGENT
+  rm -f "$PAUSE" "$PWATCH"
+  punlock
+  echo "awake: pause cancelled; nothing will come back by itself"
+  (( agent )) && ! agent_running && echo "  (agent mode was paused: it starts at your next login, or now with 'awake agent'; 'awake agent off' removes it)"
+  return 0
+}
+
+pause_cmd() {
+  case ${1:-} in
+    off|stop) resume_cmd; return $?;;
+  esac
+  local secs
+  [[ $# == 1 ]] && secs=$(parse_dur "$1") || { echo "usage: awake pause <time>   (30m, 1h, or: awake pause until 1pm); 'awake resume' ends it"; return 1; }
+  plock || return 1
+  # Start from an earlier pause (so pausing again just moves the resume time), then add what is on now.
+  local keep=- jig=- mode=normal agent=0 old=""
+  if pause_read; then keep=$P_KEEP; jig=$P_JIG; mode=$P_MODE; agent=$P_AGENT; old=$(<"$PAUSE"); fi
+  if running; then keep=0; [[ -f $UNTIL ]] && keep=$(<"$UNTIL"); fi
+  if jiggle_running; then
+    jig=0; [[ -f $JUNTIL ]] && jig=$(<"$JUNTIL")
+    mode=normal; [[ $(cat "$JMODE" 2>/dev/null) == random ]] && mode=random
+  fi
+  [[ -f $AGENT_PLIST ]] && agent_loaded && agent=1
+  if [[ $keep == - && $jig == - ]] && (( ! agent )); then
+    punlock; echo "awake: nothing is on, so there is nothing to pause"; return 0
+  fi
+  local resume=$(( EPOCHSECONDS + secs ))
+  rm -f "$PERR"
+  # Save and start the watcher before stopping anything: never turn things off without a way back.
+  echo "$resume $keep $jig $mode $agent" > "$PAUSE"
+  if ! pause_watch $resume; then
+    if [[ -n $old ]]; then echo "$old" > "$PAUSE"; else rm -f "$PAUSE" "$PWATCH"; fi
+    punlock; echo "awake: could not start the pause timer; nothing was changed"; return 1
+  fi
+  local rc=0
+  INTERNAL=1
+  if running || [[ -f $SAVED ]]; then turn_off >/dev/null || { echo "awake: could not turn keep-awake off"; rc=1; }; fi
+  jiggle_running && { jiggle_off quiet || rc=1; }
+  if (( agent )) && agent_loaded; then
+    launchctl bootout "gui/$UID/$AGENT_LABEL" 2>/dev/null
+    local i; for i in {1..20}; do agent_loaded || break; sleep 0.1; done
+    agent_loaded && { echo "awake: could not stop agent mode"; rc=1; }
+  fi
+  INTERNAL=
+  pause_read
+  punlock
+  echo "awake: paused until $(clock $resume) ($(human $secs)); the Mac can sleep and lock as usual"
+  local back; back=$(pause_parts $resume)
+  echo "  then back on: ${back:-nothing (the timers end before the pause does)}"
+  echo "  'awake resume' ends the pause now. If the Mac is asleep then, it resumes after you wake it."
+  (( rc )) && echo "awake: not everything could be paused (see above)"
+  return $rc
+}
+
+resume_cmd() {
+  plock || return 1
+  if ! pause_read; then
+    rm -f "$PAUSE" "$PWATCH"; punlock
+    echo "awake: not paused"; return 0
+  fi
+  # The watcher calls this when time is up; a newer, longer pause must not be ended early by it.
+  if [[ $1 == due ]] && (( P_RESUME > EPOCHSECONDS )); then punlock; return 0; fi
+  rm -f "$PAUSE" "$PWATCH" "$PERR"   # first, so a failing part can't make the watcher retry forever
+  local -a failed=()
+  INTERNAL=1
+  if [[ $P_KEEP != - ]] && ! running; then
+    if (( P_KEEP == 0 )); then turn_on || failed+=(keep-awake)
+    elif (( P_KEEP > EPOCHSECONDS )); then turn_on $(( P_KEEP - EPOCHSECONDS )) || failed+=(keep-awake)
+    else echo "awake: keep-awake's time ran out during the pause, so it stays off"; fi
+  fi
+  if [[ $P_JIG != - ]] && ! jiggle_running; then
+    if (( P_JIG == 0 )); then jiggle $P_MODE || failed+=(jiggle)
+    elif (( P_JIG > EPOCHSECONDS )); then jiggle $P_MODE $(( P_JIG - EPOCHSECONDS )) || failed+=(jiggle)
+    else echo "awake: jiggle's time ran out during the pause, so it stays off"; fi
+  fi
+  if (( P_AGENT )) && [[ -f $AGENT_PLIST ]]; then agent on || failed+=("agent mode"); fi
+  INTERNAL=
+  punlock
+  if (( $#failed )); then
+    echo "${(j:, :)failed} did not come back (at $(clock $EPOCHSECONDS))" > "$PERR"
+    echo "awake: resumed, but ${(j:, :)failed} did not come back"; return 1
+  fi
+  echo "awake: resumed"
+}
+
 # ---- uninstall: awake uninstall [--all] [-y] ----
 uninstall() {
   local all=0 yes=0 a
@@ -986,7 +1169,7 @@ if (( ${argv[(I)until]} )); then
   echo "awake: until $(date -r $(( EPOCHSECONDS + REPLY )) '+%-I:%M %p')${UNTIL_TOMORROW:+ tomorrow}"
 fi
 
-case $1 in menubar|uninstall|_restore|_menu|help|-h|--help|-v|--version|version) ;; *) ensure_menubar;; esac
+case $1 in menubar|uninstall|_restore|_resume|_menu|help|-h|--help|-v|--version|version) ;; *) ensure_menubar;; esac
 
 case $1 in
   on)
@@ -1009,9 +1192,12 @@ case $1 in
   clamshell)  clamshell "${2:-}";;
   display)    display "${2:-on}" "${3:-}";;
   all)        shift; all "$@";;
+  pause)      shift; pause_cmd "$@";;
+  resume)     resume_cmd;;
+  _resume)    resume_cmd due;;   # internal: called by the pause watcher
   uninstall)  shift; uninstall "$@";;
   _restore)   lock && { running || restore; unlock; };;   # a newer 'awake on' has its own saved setting
-  _menu)      menu;;   # internal: called by the background process when caffeinate exits
+  _menu)      menu;;
   help|-h|--help) usage;;
   -v|--version|version) echo "awake $VERSION";;
   "")         turn_on;;

@@ -1589,3 +1589,157 @@ def test_mac_display_auto_prints_nothing_stray_while_starting(tmp_path):
     r = run([MAC, "display", "auto"], tmp_path, env=env)
     assert r.returncode == 0, r.stdout + r.stderr
     assert seen.exists() and "st=" not in r.stdout
+
+
+# ---- macOS pause / resume ----
+@pytest.fixture
+def paused_mac(tmp_path):
+    """Fake caffeinate/osascript (real processes with those names), defaults and a stateful launchctl."""
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("needs a C compiler")
+    env, log = fake_system(tmp_path)
+    fake = tmp_path / "fakebin"
+    src = tmp_path / "p.c"
+    src.write_text('#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n'
+                   'int main(int c,char**v){for(int i=1;i<c;i++)if(!strcmp(v[i],"check")){puts("ok");return 0;}'
+                   'sleep(90);return 0;}\n')
+    for name in ("caffeinate", "osascript"):
+        (fake / name).unlink(missing_ok=True)
+        subprocess.run([cc, str(src), "-o", str(fake / name)], check=True)
+    loaded = tmp_path / "agent-loaded"
+    (fake / "launchctl").write_text(f"""#!/bin/sh
+case "$1" in
+  bootstrap) touch "{loaded}";;
+  bootout) rm -f "{loaded}";;
+  print) [ -e "{loaded}" ] || exit 1; echo "  pid = 4242";;
+esac
+exit 0
+""")
+    for name in ("pgrep", "open"):
+        (fake / name).write_text("#!/bin/sh\nexit 0\n")
+    for f in fake.iterdir():
+        f.chmod(0o755)
+
+    class Mac:
+        d = tmp_path / ".awake"
+        agent = loaded
+        plist = tmp_path / "Library" / "LaunchAgents" / "com.jrmma412.awake.agent.plist"
+
+        def __call__(self, *args):
+            return run([MAC, *args], tmp_path, env=env)
+
+        def on(self, name):
+            f = self.d / name
+            if not f.exists():
+                return False
+            try:
+                os.kill(int(f.read_text()), 0)
+                return True
+            except (OSError, ValueError):
+                return False
+
+        def wait(self, cond, secs=15):
+            end = time.time() + secs
+            while time.time() < end:
+                if cond():
+                    return True
+                time.sleep(0.2)
+            return False
+
+    mac = Mac()
+    yield mac
+    for name in ("pid", "jiggle.pid", "pause.pid"):
+        if mac.on(name):
+            os.kill(int((mac.d / name).read_text()), signal.SIGKILL)
+    (mac.d / "pause").unlink(missing_ok=True)
+
+
+@mac_only
+def test_mac_pause_stops_everything_and_resume_keeps_the_end_times(paused_mac):
+    m = paused_mac
+    assert m("all", "random", "8h").returncode == 0
+    keep_end = int((m.d / "until").read_text())
+    jig_end = int((m.d / "jiggle.until").read_text())
+    time.sleep(1.1)
+    r = m("pause", "1h")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "paused until" in r.stdout and "keep-awake (until" in r.stdout and "agent mode" in r.stdout
+    assert not m.on("pid") and not m.on("jiggle.pid") and not m.agent.exists()
+    assert m.plist.exists() and m.on("pause.pid")
+    st = m("status").stdout
+    assert "agent mode: paused" in st and "paused until" in st and "run 'awake agent' again" not in st
+    r = m("resume")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert m.on("pid") and m.on("jiggle.pid") and m.agent.exists()
+    assert (m.d / "jiggle.mode").read_text().strip() == "random"
+    assert abs(int((m.d / "until").read_text()) - keep_end) <= 1
+    assert abs(int((m.d / "jiggle.until").read_text()) - jig_end) <= 1
+    assert not (m.d / "pause").exists()
+
+
+@mac_only
+def test_mac_pause_resumes_by_itself_and_only_what_was_on(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0
+    assert m("pause", "2s").returncode == 0 and not m.on("pid")
+    assert m.wait(lambda: m.on("pid")), (m.d / "pause.log").read_text()
+    assert not m.on("jiggle.pid") and not m.agent.exists() and not (m.d / "until").exists()
+    assert not (m.d / "pause").exists() and not (m.d / "pause.error").exists()
+
+
+@mac_only
+def test_mac_pause_longer_than_the_timer_leaves_it_off(paused_mac):
+    m = paused_mac
+    assert m("on", "2s").returncode == 0
+    r = m("pause", "4s")
+    assert "nothing (the timers end before the pause does)" in r.stdout, r.stdout
+    assert m.wait(lambda: not (m.d / "pause").exists())
+    assert not m.on("pid")
+    assert "ran out during the pause" in (m.d / "pause.log").read_text()
+
+
+@mac_only
+@pytest.mark.parametrize("args", [("off",), ("all", "off"), ("jiggle", "off"), ("agent", "off")])
+def test_mac_pause_is_cancelled_by_turning_things_off(paused_mac, args):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "1h").returncode == 0
+    r = m(*args)
+    assert "pause cancelled" in r.stdout, r.stdout + r.stderr
+    assert not (m.d / "pause").exists() and not m.on("pid") and not m.on("jiggle.pid")
+    assert "paused" not in m("status").stdout
+    assert "not paused" in m("resume").stdout and not m.on("pid")
+
+
+@mac_only
+def test_mac_pause_again_keeps_what_was_on(paused_mac):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "1h").returncode == 0
+    first = (m.d / "pause").read_text().split()
+    r = m("pause", "2h")
+    assert r.returncode == 0, r.stdout + r.stderr
+    second = (m.d / "pause").read_text().split()
+    assert second[1:] == first[1:] and int(second[0]) > int(first[0])
+    assert m("_resume").returncode == 0 and (m.d / "pause").exists()   # not due: stays paused
+    assert m("pause", "off").returncode == 0
+    assert m.on("pid") and m.on("jiggle.pid") and m.agent.exists()
+
+
+@mac_only
+def test_mac_interrupted_pause_can_still_be_resumed(paused_mac):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "1h").returncode == 0
+    os.kill(int((m.d / "pause.pid").read_text()), signal.SIGKILL)   # as a restart would
+    assert m.wait(lambda: not m.on("pause.pid"))
+    assert "pause: interrupted" in m("status").stdout
+    assert m("resume").returncode == 0 and m.on("pid") and m.on("jiggle.pid")
+
+
+@mac_only
+def test_mac_pause_with_nothing_on_or_bad_time(paused_mac):
+    m = paused_mac
+    r = m("pause", "1h")
+    assert r.returncode == 0 and "nothing to pause" in r.stdout and not (m.d / "pause").exists()
+    for args in (("pause",), ("pause", "2x"), ("pause", "1h", "extra")):
+        r = m(*args)
+        assert r.returncode == 1 and "usage: awake pause" in r.stdout, r.stdout

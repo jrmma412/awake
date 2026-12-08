@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.0 (2026-12-08)
+
+- macOS: `awake pause <time>` stops keep-awake, jiggle and agent mode, then brings back what was on. Timers
+  keep their original end time. `awake resume` ends the pause early; turning a part on or off cancels it.
+- Linux: only the version number changes.
+
 ## 1.16.1 (2026-12-02)
 
 - macOS: `awake display auto` no longer prints a stray `st=...` block while waiting for auto mode to start.
