@@ -260,6 +260,25 @@ awake all --display       # ...or turn everything on, including the virtual disp
 - If one part can't start (for example jiggle without the Accessibility permission),
   `awake all` says so and the others still run.
 
+## Take a break: `awake pause` (macOS)
+
+```
+awake pause 1h          # stop keep-awake, jiggle and agent mode, then bring back what was on
+awake pause until 1pm   # the same, with a clock time
+awake resume            # end the pause now
+```
+
+- Timers keep their original end time, so the pause counts toward them: `awake all 8h` at 9:00 with an
+  hour's pause still ends at 5:00. A timer that ends during the pause stays off afterwards.
+- Only what was on comes back, with the same jiggle mode. The virtual display is left as it is.
+- During the pause the Mac can sleep and lock as usual. awake does not wake it: if it is asleep when the
+  pause ends, it resumes after you wake it.
+- Turning any part on or off yourself (`awake off`, `awake all off`, `awake jiggle`, ...) cancels the pause. Agent mode, if it was paused, starts again
+  (`awake agent off` and `awake all off` then remove it as usual).
+- After a restart the pause is interrupted: agent mode starts at login as usual, and `awake resume`
+  brings back the rest. `awake status` says so. The same applies if a part fails to come back.
+- Output from an automatic resume goes to `~/.awake/pause.log`.
+
 ## Mix and match
 
 `awake` (keep awake, screen saver off), `awake jiggle` and `awake agent` are three

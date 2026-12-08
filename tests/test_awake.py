@@ -1589,3 +1589,255 @@ def test_mac_display_auto_prints_nothing_stray_while_starting(tmp_path):
     r = run([MAC, "display", "auto"], tmp_path, env=env)
     assert r.returncode == 0, r.stdout + r.stderr
     assert seen.exists() and "st=" not in r.stdout
+
+
+# ---- macOS pause / resume ----
+@pytest.fixture
+def paused_mac(tmp_path):
+    """Fake caffeinate/osascript (real processes with those names), defaults and a stateful launchctl."""
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("needs a C compiler")
+    env, log = fake_system(tmp_path)
+    fake = tmp_path / "fakebin"
+    src = tmp_path / "p.c"
+    src.write_text('#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n'
+                   'int main(int c,char**v){for(int i=1;i<c;i++)if(!strcmp(v[i],"check")){puts("ok");return 0;}'
+                   'sleep(90);return 0;}\n')
+    for name in ("caffeinate", "osascript"):
+        (fake / name).unlink(missing_ok=True)
+        subprocess.run([cc, str(src), "-o", str(fake / name)], check=True)
+    loaded = tmp_path / "agent-loaded"
+    (fake / "launchctl").write_text(f"""#!/bin/sh
+case "$1" in
+  bootstrap) touch "{loaded}";;
+  bootout) rm -f "{loaded}";;
+  print) [ -e "{loaded}" ] || exit 1; echo "  pid = 4242";;
+esac
+exit 0
+""")
+    for name in ("pgrep", "open"):
+        (fake / name).write_text("#!/bin/sh\nexit 0\n")
+    caps = tmp_path / "caps"
+    caps.write_text("CPU Graphics Audio Network")
+    (fake / "pmset").write_text(f'#!/bin/sh\necho "Current System Capabilities are: $(cat "{caps}")"\n')
+    for f in fake.iterdir():
+        f.chmod(0o755)
+
+    class Mac:
+        d = tmp_path / ".awake"
+        agent = loaded
+        capabilities = caps
+        tmp = tmp_path
+        environ = env
+        plist = tmp_path / "Library" / "LaunchAgents" / "com.jrmma412.awake.agent.plist"
+
+        def __call__(self, *args):
+            return run([MAC, *args], tmp_path, env=env)
+
+        def on(self, name):
+            f = self.d / name
+            if not f.exists():
+                return False
+            try:
+                os.kill(int(f.read_text()), 0)
+                return True
+            except (OSError, ValueError):
+                return False
+
+        def wait(self, cond, secs=15):
+            end = time.time() + secs
+            while time.time() < end:
+                if cond():
+                    return True
+                time.sleep(0.2)
+            return False
+
+    mac = Mac()
+    yield mac
+    for name in ("pid", "jiggle.pid", "pause.pid"):
+        if mac.on(name):
+            os.kill(int((mac.d / name).read_text()), signal.SIGKILL)
+    (mac.d / "pause").unlink(missing_ok=True)
+
+
+@mac_only
+def test_mac_pause_stops_everything_and_resume_keeps_the_end_times(paused_mac):
+    m = paused_mac
+    assert m("all", "random", "8h").returncode == 0
+    keep_end = int((m.d / "until").read_text())
+    jig_end = int((m.d / "jiggle.until").read_text())
+    time.sleep(1.1)
+    r = m("pause", "1h")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "paused until" in r.stdout and "keep-awake (until" in r.stdout and "agent mode" in r.stdout
+    assert not m.on("pid") and not m.on("jiggle.pid") and not m.agent.exists()
+    assert m.plist.exists() and m.on("pause.pid")
+    st = m("status").stdout
+    assert "agent mode: paused" in st and "paused until" in st and "run 'awake agent' again" not in st
+    r = m("resume")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert m.on("pid") and m.on("jiggle.pid") and m.agent.exists()
+    assert (m.d / "jiggle.mode").read_text().strip() == "random"
+    assert abs(int((m.d / "until").read_text()) - keep_end) <= 1
+    assert abs(int((m.d / "jiggle.until").read_text()) - jig_end) <= 1
+    assert not (m.d / "pause").exists()
+
+
+@mac_only
+def test_mac_pause_resumes_by_itself_and_only_what_was_on(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0
+    assert m("pause", "2s").returncode == 0 and not m.on("pid")
+    assert m.wait(lambda: m.on("pid")), (m.d / "pause.log").read_text()
+    assert not m.on("jiggle.pid") and not m.agent.exists() and not (m.d / "until").exists()
+    assert not (m.d / "pause").exists() and not (m.d / "pause.error").exists()
+
+
+@mac_only
+def test_mac_pause_longer_than_the_timer_leaves_it_off(paused_mac):
+    m = paused_mac
+    assert m("on", "2s").returncode == 0
+    r = m("pause", "4s")
+    assert "nothing (the timers end before the pause does)" in r.stdout, r.stdout
+    assert m.wait(lambda: not (m.d / "pause").exists())
+    assert not m.on("pid")
+    assert "ran out during the pause" in (m.d / "pause.log").read_text()
+
+
+@mac_only
+@pytest.mark.parametrize("args", [("off",), ("all", "off"), ("jiggle", "off"), ("agent", "off")])
+def test_mac_pause_is_cancelled_by_turning_things_off(paused_mac, args):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "1h").returncode == 0
+    r = m(*args)
+    assert "pause cancelled" in r.stdout, r.stdout + r.stderr
+    assert not (m.d / "pause").exists() and not m.on("pid") and not m.on("jiggle.pid")
+    # agent mode comes back unless the command removes it
+    removes = "agent" in args or "all" in args
+    assert m.agent.exists() != removes and m.plist.exists() != removes
+    assert "has been restarted" in r.stdout
+    assert "paused" not in m("status").stdout
+    assert "not paused" in m("resume").stdout and not m.on("pid")
+
+
+@mac_only
+def test_mac_pause_again_keeps_what_was_on(paused_mac):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "1h").returncode == 0
+    first = (m.d / "pause").read_text().split()
+    r = m("pause", "2h")
+    assert r.returncode == 0, r.stdout + r.stderr
+    second = (m.d / "pause").read_text().split()
+    assert second[1:] == first[1:] and int(second[0]) > int(first[0])
+    assert m("_resume").returncode == 0 and (m.d / "pause").exists()   # not due: stays paused
+    assert m("pause", "off").returncode == 0
+    assert m.on("pid") and m.on("jiggle.pid") and m.agent.exists()
+
+
+@mac_only
+def test_mac_interrupted_pause_can_still_be_resumed(paused_mac):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "1h").returncode == 0
+    os.kill(int((m.d / "pause.pid").read_text()), signal.SIGKILL)   # as a restart would
+    assert m.wait(lambda: not m.on("pause.pid"))
+    assert "pause: not finished" in m("status").stdout
+    assert m("resume").returncode == 0 and m.on("pid") and m.on("jiggle.pid")
+
+
+@mac_only
+def test_mac_pause_with_nothing_on_or_bad_time(paused_mac):
+    m = paused_mac
+    r = m("pause", "1h")
+    assert r.returncode == 0 and "nothing to pause" in r.stdout and not (m.d / "pause").exists()
+    for args in (("pause",), ("pause", "2x"), ("pause", "1h", "extra")):
+        r = m(*args)
+        assert r.returncode == 1 and "usage: awake pause" in r.stdout, r.stdout
+
+
+@mac_only
+def test_mac_off_during_an_automatic_resume_wins(paused_mac):
+    m = paused_mac
+    assert m("all").returncode == 0 and m("pause", "2s").returncode == 0
+    end = time.time() + 20
+    while (m.d / "pause").exists() and time.time() < end:
+        time.sleep(0.02)
+    r = m("all", "off")   # the resume has claimed the pause and is still working
+    assert r.returncode == 0, r.stdout + r.stderr
+    time.sleep(3)
+    assert not m.on("pid") and not m.on("jiggle.pid") and not m.agent.exists()
+
+
+@mac_only
+def test_mac_resume_waits_for_a_real_wake(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0
+    m.capabilities.write_text("CPU Network")   # Power Nap
+    assert m("pause", "1s").returncode == 0
+    time.sleep(5)
+    assert (m.d / "pause").exists() and not m.on("pid")
+    m.capabilities.write_text("CPU Graphics Audio Network")
+    assert m.wait(lambda: m.on("pid"))
+
+
+@mac_only
+def test_mac_new_pause_drops_an_unfinished_one(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0 and m("pause", "1h").returncode == 0
+    os.kill(int((m.d / "pause.pid").read_text()), signal.SIGKILL)
+    assert m.wait(lambda: not m.on("pause.pid"))
+    (m.d / "pause").write_text("1 0 - normal 0\n")   # a leftover, as after a restart
+    (m.d / "jiggle.pid").unlink(missing_ok=True)
+    m.agent.touch()
+    m.plist.parent.mkdir(parents=True, exist_ok=True)
+    m.plist.write_text("x")
+    r = m("pause", "1h")
+    assert "dropped an earlier pause" in r.stdout, r.stdout
+    assert (m.d / "pause").read_text().split()[1:] == ["-", "-", "normal", "1"]
+
+
+@mac_only
+def test_mac_failed_resume_can_be_retried(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0 and m("pause", "1h").returncode == 0
+    caffeinate = m.tmp / "fakebin" / "caffeinate"
+    good = caffeinate.read_bytes()
+    caffeinate.write_text("#!/bin/sh\nexit 1\n")
+    r = m("resume")
+    assert r.returncode == 1 and "did not come back" in r.stdout, r.stdout
+    assert "pause: not finished" in m("status").stdout
+    caffeinate.write_bytes(good)
+    assert m("resume").returncode == 0 and m.on("pid") and not (m.d / "pause").exists()
+
+
+@mac_only
+def test_mac_resumed_timer_does_not_wake_the_display(paused_mac):
+    m = paused_mac
+    assert m("on", "8h").returncode == 0 and m("pause", "1h").returncode == 0
+    assert m("resume").returncode == 0
+    args = subprocess.run(["ps", "-p", (m.d / "pid").read_text().strip(), "-o", "args="],
+                          capture_output=True, text=True).stdout
+    assert " -dims -t " in args, args
+
+
+@mac_only
+def test_mac_menu_does_not_claim_a_stopped_agent_is_on(paused_mac):
+    m = paused_mac
+    assert m("agent").returncode == 0
+    m.agent.unlink()
+    assert "Agent mode: installed but not running" in m("_menu").stdout
+
+
+@mac_only
+def test_mac_failed_automatic_resume_is_not_retried(paused_mac):
+    m = paused_mac
+    assert m("on").returncode == 0 and m("pause", "2s").returncode == 0
+    watcher = int((m.d / "pause.pid").read_text())
+    (m.tmp / "fakebin" / "caffeinate").write_text("#!/bin/sh\nexit 1\n")
+
+    def gone():
+        return subprocess.run(["ps", "-p", str(watcher)], capture_output=True).returncode != 0
+
+    assert m.wait(gone), (m.d / "pause.log").read_text()
+    assert (m.d / "pause.log").read_text().count("did not come back") == 1
+    assert "pause: not finished" in m("status").stdout
