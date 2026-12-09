@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.18.0 (2026-12-09)
+
+- macOS: while the virtual display is on, the screen is kept awake (display sleep held off with `caffeinate -d`),
+  so it no longer sleeps and locks after a restart. Works for `awake display on` and `awake display auto`
+  (only while auto mode has the display on); with the display off, normal sleep and lock apply. A login item
+  (`com.jrmma412.awake.keepscreen`) does this; `awake display off` / `auto off` remove it and
+  `awake display keepscreen on|off|status` opts in or out.
+- Linux: only the version number changes.
+
 ## 1.17.0 (2026-12-08)
 
 - macOS: `awake pause <time>` stops keep-awake, jiggle and agent mode, then brings back what was on. Timers
