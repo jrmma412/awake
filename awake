@@ -2,7 +2,7 @@
 # awake - keep your Mac awake with the screen on (like caffeinate, plus screen saver handling).
 # Run `awake help` for usage.
 zmodload zsh/datetime
-VERSION=1.17.0
+VERSION=1.18.0
 D=$HOME/.awake
 PIDF=$D/pid; SAVED=$D/idleTime; UNTIL=$D/until
 JPID=$D/jiggle.pid; JUNTIL=$D/jiggle.until; JMODE=$D/jiggle.mode
@@ -44,6 +44,9 @@ awake - keep your Mac awake with the screen on
   awake display auto the virtual display only while the lid is closed (or there is none), on AC, with
                      no monitor connected; removed when one returns. Starts at login. Upgrades an older
                      vdisplay (asks first). "awake display auto off" removes it
+  awake display keepscreen [on|off|status]
+                     with the virtual display on, keep the screen from sleeping and locking (a login
+                     item holds caffeinate -d only while it is on). On by default; off opts out
   awake clamshell    will closing the lid sleep this Mac? Shows lid and sleep state, and prints the
                      command to keep it awake with the lid closed (and to undo it). Only reads; you
                      run the printed sudo command yourself
@@ -282,7 +285,7 @@ show_status() {
   fi
   jiggle_running && jiggle_status   # after the main line, so the menu's first-line read of it still works
   pause_status
-  vd_bin >/dev/null && display_line   # only when the display add-on (vdisplay) is installed
+  vd_bin >/dev/null && { display_line; ks_status; }   # only when the display add-on (vdisplay) is installed
   # Easy to forget once set, and it drains a battery with the lid closed: always mention it.
   [[ $(sleep_disabled) == yes ]] && echo "clamshell: system sleep is disabled (pmset disablesleep 1); see 'awake clamshell'"
   return 0
@@ -706,10 +709,11 @@ display_auto() {
   case ${1:-on} in
     status)
       if [[ -f $VDA_PLIST ]]; then echo "display auto: installed (starts at login)"; else echo "display auto: OFF"; fi
-      display_line; [[ $VD_RC == 2 ]] && return 1; return 0;;
+      display_line; ks_status; [[ $VD_RC == 2 ]] && return 1; return 0;;
     off)
       # Only auto mode: an always-on 'awake display' is left alone.
       vda_remove || return 1
+      vd_login || ks_remove   # an always-on display still needs its keep-screen item
       local vb; if vb=$(vd_bin) && [[ $("$vb" status 2>/dev/null) == *", auto mode"* ]]; then
         "$vb" stop >/dev/null 2>&1 || { echo "awake: could not stop vdisplay auto mode"; return 1; }
       fi
@@ -750,7 +754,7 @@ PL
 )
   # Already set up and running: leave it, so a live virtual display isn't dropped for nothing.
   if (( ! upgraded )) && [[ -f $VDA_PLIST && $(<"$VDA_PLIST") == "$want" && $("$b" status 2>/dev/null) == *", auto mode"* ]]; then
-    display_line; echo "awake: display auto is already on"; return 0
+    ks_install; display_line; ks_status; echo "awake: display auto is already on"; return 0
   fi
   # Only one copy may run: end the always-on login item, an earlier auto item and any manual copy.
   if vd_login; then
@@ -778,15 +782,17 @@ PL
     sleep 0.2
   done
   (( ok )) || { vda_remove; echo "awake: vdisplay auto mode did not start (see ~/Library/Logs/vdisplay.log); removed it again, $gone"; return 1; }
+  ks_install
   display_line
+  ks_status
   echo "awake: display auto ON (starts at login). The virtual display appears only with the lid closed (or none), on AC, and no monitor."
-  echo "  It does not keep the Mac awake. 'awake display on' or 'awake display off' ends auto mode"
+  echo "  It does not keep the Mac awake (only the screen, while the virtual display is on). 'awake display on' or 'awake display off' ends auto mode"
 }
 
 display() {
   local b brew; brew=$(brew_bin)
   case ${1:-on} in
-    status) display_line; [[ $VD_RC == 2 ]] && return 1; return 0;;
+    status) display_line; ks_status; [[ $VD_RC == 2 ]] && return 1; return 0;;
     auto) display_auto "${2:-on}";;
     on|start)
       display_install || return 1
@@ -800,10 +806,14 @@ display() {
         "$b" start >/dev/null   # not from Homebrew: this session only
         echo "awake: note: vdisplay isn't from Homebrew, so it won't start at login"
       fi
+      ks_install
       display_line
+      ks_status
       echo "  (a virtual screen for headless/lid-closed use; 'awake clamshell' shows whether the lid will sleep the Mac)"
       [[ $VD_RC == 0 ]];;
+    keepscreen) display_keepscreen "${2:-status}";;
     off|stop)
+      ks_remove
       vda_remove || return 1
       b=$(vd_bin) || { echo "awake: display add-on is not installed"; return 0; }
       local drc=0
@@ -816,6 +826,111 @@ display() {
       return 0;;
     *) echo "usage: awake display [on|off|status|auto]"; return 1;;
   esac
+}
+
+# ---- keep the screen awake while the virtual display is on ----
+# With only a virtual display (lid closed), the display sleeps after the normal timeout and macOS
+# locks the screen, which stops Messages scripting, Sunshine/Moonlight and screen capture until the
+# password is typed. So while the virtual display is ON, a login item holds a display-sleep
+# assertion (caffeinate -d); when it is off (a real monitor is back) the assertion is released and
+# the screen sleeps and locks normally. 'awake display keepscreen off' opts out.
+KS_LABEL=com.jrmma412.awake.keepscreen
+KS_PLIST=$HOME/Library/LaunchAgents/$KS_LABEL.plist
+KS_OFF=$D/keepscreen.off   # exists = opted out
+KS_PID=$D/keepscreen.pid
+# Is the virtual display on right now? Always-on mode: vdisplay status exits 0 (2 = not online).
+# Auto mode: "auto mode" on the first line and a "virtual display on: ..." line.
+vd_is_on() {
+  local b out rc; b=$(vd_bin) || return 1
+  out=$("$b" status 2>/dev/null); rc=$?
+  if [[ ${out%%$'\n'*} == *", auto mode" ]]; then
+    [[ $out == *$'\n'*"virtual display on"* ]]; return
+  fi
+  (( rc == 0 ))
+}
+ks_install() {
+  [[ -e $KS_OFF ]] && return 0
+  local exe=${SELF//&/&amp;} log=${HOME//&/&amp;}/Library/Logs/awake-keepscreen.log
+  exe=${exe//</&lt;}; log=${log//</&lt;}
+  local want
+  want=$(cat <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$KS_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$exe</string><string>_keep_screen</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+PL
+)
+  # Same file and already loaded: leave it running.
+  [[ -f $KS_PLIST && $(<"$KS_PLIST") == "$want" ]] && launchctl print "gui/$UID/$KS_LABEL" >/dev/null 2>&1 && return 0
+  mkdir -p "${KS_PLIST:h}" "$HOME/Library/Logs"
+  print -r -- "$want" > "$KS_PLIST" && chmod 644 "$KS_PLIST"
+  launchctl bootout "gui/$UID/$KS_LABEL" 2>/dev/null
+  launchctl enable "gui/$UID/$KS_LABEL" 2>/dev/null
+  local i ok=0
+  for i in {1..5}; do
+    launchctl bootstrap "gui/$UID" "$KS_PLIST" 2>/dev/null && { ok=1; break; }
+    sleep 0.5
+  done
+  (( ok )) || echo "awake: could not start the keep-screen-awake login item (launchctl refused); the display may sleep and lock"
+  return 0
+}
+ks_remove() {
+  launchctl bootout "gui/$UID/$KS_LABEL" 2>/dev/null
+  rm -f "$KS_PLIST" "$KS_PID"
+  return 0
+}
+ks_status() {
+  if [[ -e $KS_OFF ]]; then echo "screen: not kept awake (opted out; 'awake display keepscreen on' to enable)"
+  elif [[ -f $KS_PLIST ]]; then echo "screen: kept awake while the virtual display is on (login item installed)"
+  fi
+}
+display_keepscreen() {
+  case ${1:-status} in
+    status)
+      if [[ -e $KS_OFF ]]; then echo "keepscreen: OFF (opted out)"
+      elif [[ -f $KS_PLIST ]]; then echo "keepscreen: ON (the screen is kept awake while the virtual display is on)"
+      else echo "keepscreen: ON by default (installed by 'awake display on' or 'awake display auto')"; fi;;
+    off) : > "$KS_OFF"; ks_remove; echo "awake: keepscreen OFF (the screen sleeps and locks normally, even with the virtual display on)";;
+    on)
+      rm -f "$KS_OFF"
+      if [[ -f $VDA_PLIST ]] || vd_login || vd_is_on; then ks_install; echo "awake: keepscreen ON (the screen is kept awake while the virtual display is on)"
+      else echo "awake: keepscreen ON (takes effect when you run 'awake display on' or 'awake display auto')"; fi;;
+    *) echo "usage: awake display keepscreen [on|off|status]"; return 1;;
+  esac
+}
+# Internal: what the login item runs. Holds `caffeinate -d` exactly while the virtual display is on.
+keep_screen() {
+  local hpid= iv=${AWAKE_KEEP_INTERVAL:-5} old
+  old=$(<"$KS_PID" 2>/dev/null)
+  if [[ -n $old && $old != $$ ]] && kill -0 "$old" 2>/dev/null; then echo "awake: keep-screen is already running (pid $old)"; return 0; fi
+  echo $$ > "$KS_PID"
+  _ks_release() { [[ -n $hpid ]] && kill "$hpid" 2>/dev/null; hpid=; }
+  trap '_ks_release; rm -f "$KS_PID"; exit 0' TERM INT HUP
+  trap '_ks_release' EXIT
+  while :; do
+    [[ -e $KS_OFF ]] && break
+    if vd_is_on; then
+      if [[ -n $hpid ]] && ! kill -0 "$hpid" 2>/dev/null; then hpid=; fi
+      # -w: the holder ends by itself if this loop is killed without a chance to clean up.
+      [[ -z $hpid ]] && { caffeinate -d -w $$ & hpid=$!; }
+    else
+      _ks_release
+    fi
+    sleep "$iv" & wait $!
+  done
+  _ks_release; rm -f "$KS_PID"
 }
 
 # ---- awake clamshell: lid-closed sleep state, and the command to change it ----
@@ -1129,6 +1244,7 @@ uninstall() {
   jiggle_running && echo "  - stop the mouse jiggle"
   [[ -f $AGENT_PLIST ]] && echo "  - remove agent mode (the always-on login item)"
   [[ -f $VDA_PLIST ]] && echo "  - stop vdisplay's auto mode and remove its login item"
+  [[ -f $KS_PLIST ]] && echo "  - remove the keep-screen-awake login item"
   vd_bin >/dev/null && echo "  - keep vdisplay (the display add-on is a separate tool; remove it with: brew uninstall vdisplay)"
   if (( brewed )); then echo "  - run: brew uninstall awake"; else echo "  - delete $self"; fi
   echo "  - remove any PATH line awake added to ~/.zshrc / ~/.zprofile"
@@ -1153,6 +1269,7 @@ uninstall() {
   rm -f "$sbdir/awake.5s.sh"
   [[ -f $AGENT_PLIST ]] && agent off
   vda_remove
+  ks_remove
   local f t
   for f in ~/.zshrc ~/.zprofile; do
     if [[ -f $f ]] && grep -q "$MARK" "$f"; then
@@ -1203,7 +1320,7 @@ if (( ${argv[(I)until]} )); then
   echo "awake: until $(date -r $(( EPOCHSECONDS + REPLY )) '+%-I:%M %p')${UNTIL_TOMORROW:+ tomorrow}"
 fi
 
-case $1 in menubar|uninstall|_restore|_resume|_menu|help|-h|--help|-v|--version|version) ;; *) ensure_menubar;; esac
+case $1 in menubar|uninstall|_restore|_resume|_menu|_keep_screen|help|-h|--help|-v|--version|version) ;; *) ensure_menubar;; esac
 
 case $1 in
   on)
@@ -1232,6 +1349,7 @@ case $1 in
   uninstall)  shift; uninstall "$@";;
   _restore)   lock && { running || restore; unlock; };;   # a newer 'awake on' has its own saved setting
   _menu)      menu;;
+  _keep_screen) keep_screen;;
   help|-h|--help) usage;;
   -v|--version|version) echo "awake $VERSION";;
   "")         turn_on;;

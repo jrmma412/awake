@@ -216,7 +216,17 @@ awake display          # install vdisplay if needed, add the virtual display now
 awake display status   # is it on?
 awake display off      # remove the virtual display (vdisplay itself stays installed)
 awake display auto     # macOS: only while no monitor is connected (see below)
+awake display keepscreen off   # macOS: opt out of keeping the screen awake (on / status also work)
 ```
+
+- **Screen stays awake while the virtual display is on (macOS).** With only a virtual display, the
+  display would sleep after the normal timeout and macOS would lock the screen, which stops Messages
+  scripting, Sunshine/Moonlight and screen capture until the password is typed (typically after a
+  restart). `awake display on` and `awake display auto` therefore also install a login item
+  (`com.jrmma412.awake.keepscreen`) that holds `caffeinate -d` only while the virtual display is on, checked
+  every 5 seconds; with the display off (a real monitor is back) it lets go, so the screen sleeps
+  and locks normally. `awake display off` and `awake display auto off` remove it, and
+  `awake display keepscreen off` opts out (the setting is kept in `~/.awake`).
 
 - Left on next to real monitors, the virtual display is one more screen you can't see, and windows
   can open on it. `awake display auto` (macOS) uses vdisplay's auto mode instead: the display is

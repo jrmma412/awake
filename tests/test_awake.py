@@ -1841,3 +1841,164 @@ def test_mac_failed_automatic_resume_is_not_retried(paused_mac):
     assert m.wait(gone), (m.d / "pause.log").read_text()
     assert (m.d / "pause.log").read_text().count("did not come back") == 1
     assert "pause: not finished" in m("status").stdout
+
+
+# ---- macOS: keep the screen awake while the virtual display is on ----
+def fake_ks(tmp_path, mode="always", on=True):
+    """Fake vdisplay (always-on or auto-mode output, flipped by the 'on' file), caffeinate (logs its
+    start, sleeps until killed), launchctl and brew. Nothing real is touched."""
+    fake = tmp_path / "fakebin"
+    fake.mkdir(exist_ok=True)
+    calls = tmp_path / "calls.log"
+    onf = tmp_path / "vd-on"
+    up = tmp_path / "auto-up"
+    if on:
+        onf.write_text("")
+    if mode == "auto":
+        status = f'''if [ -f "{up}" ]; then echo "vdisplay: running (pid 1), auto mode"
+  if [ -f "{onf}" ]; then echo "  virtual display on: lid closed"; exit 0; fi
+  echo "  virtual display off: a physical monitor is connected"; exit 3; fi
+echo "vdisplay: not running"; exit 1'''
+    else:
+        status = f'''if [ -f "{onf}" ]; then echo "vdisplay: running (pid 1)"; echo '  display id 17, 1920x1080 @ 60Hz, name "vdisplay"'; exit 0; fi
+echo "vdisplay: not running"; exit 1'''
+    (fake / "vdisplay").write_text(f"""#!/bin/sh
+echo "vdisplay $*" >> "{calls}"
+case "$1" in
+  --help) echo "vdisplay auto [options]";;
+  stop) rm -f "{up}";;
+  status) {status};;
+esac
+""")
+    (fake / "caffeinate").write_text(f'#!/bin/sh\necho "caffeinate $$ $*" >> "{calls}"\nexec sleep 3141\n')
+    start = f'[ "$1" = bootstrap ] && touch "{up}"'
+    (fake / "launchctl").write_text(f'#!/bin/sh\necho "launchctl $*" >> "{calls}"\n{start}\nexit 0\n')
+    (fake / "brew").write_text(f'#!/bin/sh\necho "brew $*" >> "{calls}"\nexit 0\n')
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    la = tmp_path / "Library" / "LaunchAgents"
+    return {"PATH": f"{fake}:{os.environ['PATH']}", "AWAKE_KEEP_INTERVAL": "0.2"}, calls, onf, la / "com.jrmma412.awake.keepscreen.plist"
+
+
+def caffeinates(calls):
+    return [l for l in (calls.read_text().splitlines() if calls.exists() else []) if l.startswith("caffeinate")]
+
+
+def alive_caffeinate_count(tmp_path):
+    out = subprocess.run(["pgrep", "-f", "sleep 3141"], capture_output=True, text=True).stdout   # the fake caffeinate's own process
+    return len(out.split())
+
+
+def start_keep(tmp_path, env):
+    e = awake_env(tmp_path, env)
+    e["PATH"] = guard_launchctl(tmp_path, e["PATH"])
+    return subprocess.Popen([str(MAC), "_keep_screen"], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def wait_for(cond, secs=10):
+    end = time.time() + secs
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@mac_only
+@pytest.mark.parametrize("mode", ["always", "auto"])
+def test_mac_keep_screen_holds_only_while_display_on(tmp_path, mode):
+    env, calls, onf, _ = fake_ks(tmp_path, mode)
+    if mode == "auto":
+        (tmp_path / "auto-up").write_text("")
+    p = start_keep(tmp_path, env)
+    try:
+        assert wait_for(lambda: len(caffeinates(calls)) == 1)
+        assert "-d" in caffeinates(calls)[0].split()
+        time.sleep(1)                                 # several rounds: still exactly one holder
+        assert len(caffeinates(calls)) == 1
+        onf.unlink()                                  # display goes off -> holder released
+        assert wait_for(lambda: alive_caffeinate_count(tmp_path) == 0)
+        onf.write_text("")                            # and back on -> a new holder
+        assert wait_for(lambda: len(caffeinates(calls)) == 2)
+    finally:
+        p.terminate()
+        p.wait(timeout=10)
+    assert wait_for(lambda: alive_caffeinate_count(tmp_path) == 0)   # exit releases the holder
+
+
+@mac_only
+def test_mac_keep_screen_idle_when_display_off(tmp_path):
+    env, calls, _, _ = fake_ks(tmp_path, "auto", on=False)
+    (tmp_path / "auto-up").write_text("")             # auto mode running, virtual display off
+    p = start_keep(tmp_path, env)
+    try:
+        time.sleep(1.2)
+        assert caffeinates(calls) == []
+    finally:
+        p.terminate()
+        p.wait(timeout=10)
+
+
+@mac_only
+def test_mac_keep_screen_second_copy_does_not_double_hold(tmp_path):
+    env, calls, _, _ = fake_ks(tmp_path)
+    p = start_keep(tmp_path, env)
+    try:
+        assert wait_for(lambda: len(caffeinates(calls)) == 1)
+        r = run([MAC, "_keep_screen"], tmp_path, env=env)
+        assert "already running" in r.stdout
+        assert len(caffeinates(calls)) == 1
+    finally:
+        p.terminate()
+        p.wait(timeout=10)
+
+
+@mac_only
+@pytest.mark.parametrize("cmd,mode", [(["display", "on"], "always"), (["display", "auto"], "auto")])
+def test_mac_display_on_and_auto_install_keepscreen_item(tmp_path, cmd, mode):
+    env, calls, _, plist = fake_ks(tmp_path, mode, on=(mode == "always"))
+    run([MAC, *cmd], tmp_path, env=env)
+    text = plist.read_text()
+    assert "<string>_keep_screen</string>" in text and "RunAtLoad" in text and "KeepAlive" in text and "Aqua" in text
+    assert subprocess.run(["plutil", "-lint", str(plist)], capture_output=True).returncode == 0
+    assert "launchctl bootstrap" in calls.read_text()
+    assert "kept awake while the virtual display is on" in run([MAC, "display", "status"], tmp_path, env=env).stdout
+    assert "kept awake while the virtual display is on" in run([MAC, "status"], tmp_path, env=env).stdout
+
+
+@mac_only
+@pytest.mark.parametrize("on_cmd,off_cmd,mode", [(["display", "on"], ["display", "off"], "always"),
+                                                 (["display", "auto"], ["display", "off"], "auto"),
+                                                 (["display", "auto"], ["display", "auto", "off"], "auto")])
+def test_mac_display_off_removes_keepscreen_item(tmp_path, on_cmd, off_cmd, mode):
+    env, calls, _, plist = fake_ks(tmp_path, mode, on=(mode == "always"))
+    run([MAC, *on_cmd], tmp_path, env=env)
+    assert plist.exists()
+    run([MAC, *off_cmd], tmp_path, env=env)
+    assert not plist.exists()
+    assert f"launchctl bootout gui/{os.getuid()}/com.jrmma412.awake.keepscreen" in calls.read_text()
+
+
+@mac_only
+def test_mac_keepscreen_opt_out_is_respected(tmp_path):
+    env, calls, _, plist = fake_ks(tmp_path)
+    r = run([MAC, "display", "keepscreen", "off"], tmp_path, env=env)
+    assert "keepscreen OFF" in r.stdout
+    run([MAC, "display", "on"], tmp_path, env=env)
+    assert not plist.exists()
+    assert "keepscreen: OFF" in run([MAC, "display", "keepscreen", "status"], tmp_path, env=env).stdout
+    run([MAC, "display", "keepscreen", "on"], tmp_path, env=env)      # back on, and the display is on now
+    assert plist.exists()
+    assert "keepscreen: ON" in run([MAC, "display", "keepscreen"], tmp_path, env=env).stdout
+    assert run([MAC, "display", "keepscreen", "bogus"], tmp_path, env=env).returncode == 1
+
+
+@mac_only
+def test_mac_auto_off_keeps_item_for_always_on_display(tmp_path):
+    env, calls, _, plist = fake_ks(tmp_path, "auto", on=False)
+    agents = tmp_path / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "sh.brew.vdisplay.plist").write_text("x")               # always-on login item present
+    plist.write_text("x")
+    run([MAC, "display", "auto", "off"], tmp_path, env=env)
+    assert plist.exists()
